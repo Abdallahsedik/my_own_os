@@ -202,7 +202,7 @@ jobs:
           arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
             -DOS_TARGET_CORE=OS_CORE_CM4 -DOS_CPU_CLOCK_HZ=16000000UL \
             $WFLAGS -I RTOS -I RTOS/inc \
-            -T Inc/STM32F401CCUX_FLASH.ld -nostartfiles -Wl,--gc-sections \
+            -T Inc/STM32F401CCUX_FLASH.ld -nostdlib -Wl,--gc-sections \
             Inc/startup_stm32f401ccux.s \
             Inc/system_stm32f4xx.c \
             App/main.c \
