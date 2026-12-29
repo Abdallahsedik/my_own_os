@@ -37,14 +37,17 @@ jobs:
       - name: Create reports directory
         run: mkdir -p reports
 
-      - name: Compile and run host unit tests (with gcov coverage)
+      - name: Compile and run real host unit tests (links Scheduler.c + OS.c + ASan/UBSan + gcov)
         run: |
           gcc -Wall -Wextra -Werror --coverage \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
             -include tests/host_port/Cortexmx_OsPorting.h \
             -include tests/host_port/Os_Cfg.h \
             -I tests/host_port \
             -I RTOS/inc \
             tests/test_os.c \
+            RTOS/OS.c \
+            RTOS/Scheduler.c \
             RTOS/MyRtos_FIFO.c \
             -o tests/test_os
 
@@ -53,16 +56,19 @@ jobs:
       - name: Generate gcov branch coverage report
         run: |
           : > reports/gcov_summary.txt
-          gcno=$(find . tests -maxdepth 2 -name "*MyRtos_FIFO.gcno" | head -n 1)
-          if [ -n "$gcno" ]; then
-            echo "=== RTOS/MyRtos_FIFO.c ===" | tee -a reports/gcov_summary.txt
-            gcov -b "$gcno" | tee -a reports/gcov_summary.txt
-          fi
+          for mod in MyRtos_FIFO Scheduler OS; do
+            gcno=$(find . tests -maxdepth 2 -name "*${mod}.gcno" | head -n 1)
+            if [ -n "$gcno" ]; then
+              echo "=== RTOS/${mod}.c ===" | tee -a reports/gcov_summary.txt
+              gcov -b "$gcno" | tee -a reports/gcov_summary.txt
+            fi
+          done
           mv -f *.gcov reports/ 2>/dev/null || true
 
-      - name: Run static analysis (cppcheck)
+      - name: Run static analysis (cppcheck, strict exit code)
         run: |
-          cppcheck --std=c99 --enable=warning,style,performance \
+          cppcheck --std=c99 -D__CPPCHECK__ --error-exitcode=1 \
+            --enable=warning,style,performance \
             -I RTOS \
             -I RTOS/inc \
             RTOS/OS.c \
@@ -71,14 +77,13 @@ jobs:
             RTOS/Systick.c \
             RTOS/MyRtos_FIFO.c \
             RTOS/Os_Cfg.c \
-            > reports/cppcheck_report.txt 2>&1 || true
-          echo "" >> reports/cppcheck_report.txt
-          echo "Result: cppcheck completed (0 warnings / 0 errors if none listed above)." >> reports/cppcheck_report.txt
-          cat reports/cppcheck_report.txt
+            App/main.c \
+            2>&1 | tee reports/cppcheck_report.txt
 
-      - name: Run MISRA C:2012 check (cppcheck misra addon)
+      - name: Run MISRA C:2012 check (cppcheck misra addon, strict exit code)
         run: |
-          cppcheck --std=c99 --addon=misra --inline-suppr \
+          cppcheck --std=c99 -D__CPPCHECK__ --error-exitcode=1 \
+            --addon=misra --inline-suppr \
             -I RTOS \
             -I RTOS/inc \
             RTOS/OS.c \
@@ -87,10 +92,8 @@ jobs:
             RTOS/Systick.c \
             RTOS/MyRtos_FIFO.c \
             RTOS/Os_Cfg.c \
-            > reports/misra_report.txt 2>&1 || true
-          echo "" >> reports/misra_report.txt
-          echo "Result: cppcheck --addon=misra completed (rule IDs reported without proprietary rule texts)." >> reports/misra_report.txt
-          cat reports/misra_report.txt
+            App/main.c \
+            2>&1 | tee reports/misra_report.txt
 
       - name: Render Markdown reports & V&V Dashboard HTML for GitHub Pages
         run: |
@@ -192,18 +195,25 @@ jobs:
       - name: Install ARM GCC toolchain
         run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
 
-      - name: Cross-compile for Cortex-M4F (STM32F401CCU6, 16 MHz HSI, hard FPU)
+      - name: Cross-compile AND LINK STM32F401CCU6 firmware (Cortex-M4F, 16 MHz HSI, hard FPU)
         run: |
           mkdir -p /tmp/os_cm4f
           WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2"
-          for src in RTOS/OS.c RTOS/Scheduler.c RTOS/Cortexmx_OsPorting.c RTOS/Systick.c RTOS/MyRtos_FIFO.c RTOS/Os_Cfg.c; do
-            base="$(basename "$src" .c)"
-            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
-              -DOS_TARGET_CORE=OS_CORE_CM4 -DOS_CPU_CLOCK_HZ=16000000UL \
-              $WFLAGS -I RTOS -I RTOS/inc -c "$src" -o "/tmp/os_cm4f/${base}.o"
-            echo "[OK M4F] $src"
-          done
-          arm-none-eabi-size /tmp/os_cm4f/*.o
+          arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
+            -DOS_TARGET_CORE=OS_CORE_CM4 -DOS_CPU_CLOCK_HZ=16000000UL \
+            $WFLAGS -I RTOS -I RTOS/inc \
+            -T Inc/STM32F401CCUX_FLASH.ld -nostartfiles -Wl,--gc-sections \
+            Inc/startup_stm32f401ccux.s \
+            Inc/system_stm32f4xx.c \
+            App/main.c \
+            RTOS/OS.c \
+            RTOS/Scheduler.c \
+            RTOS/Cortexmx_OsPorting.c \
+            RTOS/Systick.c \
+            RTOS/MyRtos_FIFO.c \
+            RTOS/Os_Cfg.c \
+            -o /tmp/os_cm4f/myrtos_f401.elf
+          arm-none-eabi-size /tmp/os_cm4f/myrtos_f401.elf
 
       - name: Cross-compile for Cortex-M3 (STM32F103, 8 MHz HSI, soft float)
         run: |

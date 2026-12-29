@@ -40,6 +40,11 @@
 #define OS_NVIC_PRIO_BITS           (4UL)
 #endif
 
+/* Mask value written to BASEPRI to block all configurable interrupts below SVCall (prio 0) */
+#define OS_BASEPRI_MASK_ALL         ((1UL << (8UL - OS_NVIC_PRIO_BITS)) & 0xFFUL)
+/* Mask value written to BASEPRI to block OS tick / PendSV (lowest priority) */
+#define OS_BASEPRI_MASK_OS          ((((1UL << OS_NVIC_PRIO_BITS) - 1UL) << (8UL - OS_NVIC_PRIO_BITS)) & 0xFFUL)
+
 #if (OS_TARGET_CORE == OS_CORE_CM4) && defined(__VFP_FP__) && !defined(__SOFTFP__)
 #define OS_HAS_FPU                  (1U)
 #else
@@ -50,6 +55,33 @@
 #define OS_SCB_CPACR_ADDR           (0xE000ED88UL)
 #define OS_SCB_CPACR                (*((volatile uint32 *)OS_SCB_CPACR_ADDR))
 #define OS_SCB_CPACR_FPU_FULL       (0x00F00000UL)
+
+/* Fault type identifiers captured into g_os_fault_info */
+#define OS_FAULT_NONE               (0UL)
+#define OS_FAULT_HARD               (1UL)
+#define OS_FAULT_MEMMANAGE          (2UL)
+#define OS_FAULT_BUS                (3UL)
+#define OS_FAULT_USAGE              (4UL)
+#define OS_FAULT_STACK_OVERFLOW     (5UL)
+
+typedef struct
+{
+    uint32 active;
+    uint32 fault_type;
+    uint32 cfsr;
+    uint32 hfsr;
+    uint32 mmfar;
+    uint32 bfar;
+    uint32 stacked_r0;
+    uint32 stacked_pc;
+    uint32 stacked_lr;
+    uint32 stacked_xpsr;
+    uint32 psp;
+    uint32 msp;
+    uint32 exc_return;
+} OS_FaultInfo_t;
+
+extern volatile OS_FaultInfo_t g_os_fault_info;
 
 extern uint32 _estack;
 extern uint32 _end;  /* _end == _eheap */
@@ -80,7 +112,23 @@ static inline void OS_EnableIRQ(void)
     __asm volatile("cpsie i" ::: "memory");
 }
 
-/* PRIMASK save/restore critical section helpers (safe for nested calls) */
+static inline uint32 OS_GetBASEPRI(void)
+{
+    uint32 result;
+    __asm volatile("mrs %0, basepri" : "=r"(result) :: "memory");
+    return result;
+}
+
+static inline void OS_SetBASEPRI(uint32 prio)
+{
+    __asm volatile("msr basepri, %0 \n\t"
+                   "isb             \n\t"
+                   :
+                   : "r"(prio)
+                   : "memory");
+}
+
+/* PRIMASK save/restore critical section helpers (safe for nested calls in privileged mode) */
 static inline uint32 OS_EnterCritical(void)
 {
     uint32 primask;
@@ -103,29 +151,8 @@ static inline void OS_ExitCritical(uint32 primask)
 #define OS_SET_PSP(add)       __asm volatile("msr psp, %0 \n\t" :: "r"(add) : "memory")
 #define OS_GET_PSP(add)       __asm volatile("mrs %0, psp \n\t" : "=r"(add) :: "memory")
 
-#define OS_SWITCH_SP_TO_PSP   __asm volatile("mrs r0, control \n\t" \
-                                             "orr r0, r0, #0x02 \n\t" \
-                                             "msr control, r0 \n\t" \
-                                             "isb \n\t" ::: "r0", "memory")
-
-#define OS_SWITCH_SP_TO_MSP   __asm volatile("mrs r0, control \n\t" \
-                                             "bic r0, r0, #0x02 \n\t" \
-                                             "msr control, r0 \n\t" \
-                                             "isb \n\t" ::: "r0", "memory")
-
-/* clear bit 0 in control register */
-#define OS_SWITCH_TO_PRIVILEGED   __asm volatile("mrs r3, control \n\t" \
-                                                 "bic r3, r3, #0x01 \n\t" \
-                                                 "msr control, r3 \n\t" \
-                                                 "isb \n\t" ::: "r3", "memory")
-
-/* set bit 0 in control register */
-#define OS_SWITCH_TO_UNPRIVILEGED __asm volatile("mrs r3, control \n\t" \
-                                                 "orr r3, r3, #0x01 \n\t" \
-                                                 "msr control, r3 \n\t" \
-                                                 "isb \n\t" ::: "r3", "memory")
-
-void OS_LaunchFirstTask(uint32 *first_psp, uint32 msp_top);
+void OS_FaultCapture(const uint32 *frame, uint32 exc_return, uint32 fault_type);
+void OS_LaunchFirstTask(uint32 *first_psp, os_addr_t msp_top);
 void trigger_OS_PendSV(void);
 void HW_Init(void);
 void Start_Ticker(void);

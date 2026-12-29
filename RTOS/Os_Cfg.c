@@ -21,6 +21,20 @@ const TaskConfig_t TaskConfigTable[] = {
 };
 const uint8 NumberOfConfiguredTasks = (uint8)(sizeof(TaskConfigTable) / sizeof(TaskConfig_t));
 
+/* Compile-time guard: Os_Cfg.h IDs must match TaskConfigTable indices */
+_Static_assert((IDLE_ID == 0U) && (TASK1_ID == 1U) && (TASK2_ID == 2U) && (TASK3_ID == 3U),
+               "Task IDs in Os_Cfg.h must match TaskConfigTable order");
+
+/* Configured OSEK resources: ceiling must be >= highest priority of authorized tasks */
+const ResourceConfig_t ResourceConfigTable[] = {
+    /* OS_RES_0_ID: shared by task1 (prio 1) and task3 (prio 5) -> ceiling 5 */
+    { 5U, (1UL << TASK1_ID) | (1UL << TASK3_ID) },
+    /* OS_RES_1_ID: shared by task1 (prio 1) and task2 (prio 3) -> ceiling 3 */
+    { 3U, (1UL << TASK1_ID) | (1UL << TASK2_ID) },
+};
+const uint8 NumberOfConfiguredResources =
+    (uint8)(sizeof(ResourceConfigTable) / sizeof(ResourceConfig_t));
+
 /* System counter 0: ticked every 1 ms by SysTick_Handler */
 const CounterConfig_t CounterConfigTable[] = {
     { 0xFFFFFFFFUL, 1UL, 1UL },

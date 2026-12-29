@@ -8,13 +8,10 @@
 #ifndef REG_ESYS_SYSTICK_H_
 #define REG_ESYS_SYSTICK_H_
 
-/*==================================================================================================
- *                                       INCLUDES
-==================================================================================================*/
 #include "Platform_types.h"
 
 /*==================================================================================================
- *                          Base addresses for Cortex-M SysTick / SCB
+ *                          Base addresses for Cortex-M SysTick / SCB / FPU
  *==================================================================================================*/
 #define STK_BASE                    (0xE000E010UL)
 #define OS_SCB_BASE                 (0xE000ED00UL)
@@ -32,15 +29,22 @@ typedef struct
 
 typedef struct
 {
-    volatile uint32 CPUID;
-    volatile uint32 ICSR;
-    volatile uint32 VTOR;
-    volatile uint32 AIRCR;
-    volatile uint32 SCR;
-    volatile uint32 CCR;
-    volatile uint32 SHPR1;
-    volatile uint32 SHPR2;
-    volatile uint32 SHPR3;
+    volatile uint32 CPUID;     /* 0x00 */
+    volatile uint32 ICSR;      /* 0x04 */
+    volatile uint32 VTOR;      /* 0x08 */
+    volatile uint32 AIRCR;     /* 0x0C */
+    volatile uint32 SCR;       /* 0x10 */
+    volatile uint32 CCR;       /* 0x14 */
+    volatile uint32 SHPR1;     /* 0x18 */
+    volatile uint32 SHPR2;     /* 0x1C */
+    volatile uint32 SHPR3;     /* 0x20 */
+    volatile uint32 SHCSR;     /* 0x24 */
+    volatile uint32 CFSR;      /* 0x28 */
+    volatile uint32 HFSR;      /* 0x2C */
+    volatile uint32 DFSR;      /* 0x30 */
+    volatile uint32 MMFAR;     /* 0x34 */
+    volatile uint32 BFAR;      /* 0x38 */
+    volatile uint32 AFSR;      /* 0x3C */
 } OS_SCB_RegisterType;
 
 /*==================================================================================================
@@ -69,5 +73,16 @@ typedef struct
 #define OS_SCB_SHPR2_SVCALL_POS     (24UL)
 #define OS_SCB_SHPR3_PENDSV_POS     (16UL)
 #define OS_SCB_SHPR3_SYSTICK_POS    (24UL)
+
+/* SCB SHCSR bits to enable MemManage, BusFault, UsageFault separately */
+#define OS_SCB_SHCSR_MEMFAULTENA    (1UL << 16UL)
+#define OS_SCB_SHCSR_BUSFAULTENA    (1UL << 17UL)
+#define OS_SCB_SHCSR_USGFAULTENA    (1UL << 18UL)
+
+/* Cortex-M4F FPU FPCCR register */
+#define OS_SCB_FPCCR_ADDR           (0xE000EF34UL)
+#define OS_SCB_FPCCR                (*((volatile uint32 *)OS_SCB_FPCCR_ADDR))
+#define OS_SCB_FPCCR_LSPEN_MSK      (1UL << 30UL)
+#define OS_SCB_FPCCR_ASPEN_MSK      (1UL << 31UL)
 
 #endif /* REG_ESYS_SYSTICK_H_ */

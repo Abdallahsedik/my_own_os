@@ -29,9 +29,9 @@ void ShutdownOS(StatusType Error);
 StatusType TaskWait(TaskType TaskID, uint32 NoTicks);
 StatusType Os_Delay(uint32 NoTicks);
 
-/* ---- Resource management (priority ceiling protocol) ---- */
-StatusType GetResource(Resource_t* Res);
-StatusType ReleaseResource(Resource_t* Res);
+/* ---- Resource management (OSEK priority ceiling protocol, consistent with DeclareResource) ---- */
+StatusType GetResource(ResourceType ResID);
+StatusType ReleaseResource(ResourceType ResID);
 
 /* ---- Event control (ECC2) ---- */
 StatusType SetEvent(TaskType TaskID, EventMaskType Mask);

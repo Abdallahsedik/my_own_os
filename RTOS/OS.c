@@ -9,18 +9,19 @@
 #include "MyRtos_FIFO.h"
 
 Task_ref TasksPool[MAX_TASKS];
+Resource_t OsResources[OS_MAX_RESOURCES];
+
 extern FIFO_Buf_t READY_QUEUE;
 extern Task_ref *READY_QUEUE_FIFO[];
 extern Counter_t OsCounters[OS_MAX_COUNTERS];
 extern Alarm_t OsAlarms[OS_MAX_ALARMS];
 extern ScheduleTable_t OsScheduleTables[OS_MAX_SCHEDULE_TABLES];
 
-/* Interrupt nesting state */
-static uint32 s_all_irq_primask = 0UL;
-static uint32 s_suspend_all_primask = 0UL;
-static uint32 s_suspend_all_cnt = 0UL;
-static uint32 s_suspend_os_primask = 0UL;
-static uint32 s_suspend_os_cnt = 0UL;
+/* Hook diagnostic variables (inspectable in debugger) */
+volatile StatusType g_os_last_error     = E_OK;
+volatile uint32     g_os_error_count    = 0UL;
+volatile StatusType g_os_shutdown_error = E_OK;
+volatile uint8      g_os_startup_called = 0U;
 
 /* Bounded string copy helper (avoids unbounded strcpy; MISRA compliant) */
 static void Os_CopyTaskName(char *dst, const char *src, uint32 max_len)
@@ -53,10 +54,11 @@ static StatusType Os_CheckAndReportError(StatusType status)
     return status;
 }
 
-/* ---- Weak default OSEK/AUTOSAR Hooks (override in application code if needed) ---- */
+/* ---- Weak default OSEK/AUTOSAR Hooks (record diagnostics; override in app if needed) ---- */
 __attribute__((weak)) void ErrorHook(StatusType Error)
 {
-    (void)Error;
+    g_os_last_error = Error;
+    g_os_error_count++;
 }
 
 __attribute__((weak)) void PreTaskHook(void)
@@ -69,30 +71,22 @@ __attribute__((weak)) void PostTaskHook(void)
 
 __attribute__((weak)) void StartupHook(void)
 {
+    g_os_startup_called = 1U;
 }
 
 __attribute__((weak)) void ShutdownHook(StatusType Error)
 {
-    (void)Error;
+    g_os_shutdown_error = Error;
 }
 
-/* internal helper: TaskType -> TCB */
+/* O(1) internal helper: TaskType -> TCB */
 Task_ref* Os_GetTask(TaskType TaskID)
 {
-    uint32 i;
-
-    if (TaskID == INVALID_TASK)
+    if (TaskID >= MAX_TASKS)
     {
         return NULL_PTR;
     }
-    for (i = 0UL; i < OS_Control.NoOfActiveTasks; i++)
-    {
-        if (OS_Control.OSTasks[i]->TaskID == TaskID)
-        {
-            return OS_Control.OSTasks[i];
-        }
-    }
-    return NULL_PTR;
+    return OS_Control.TaskByID[TaskID];
 }
 
 StatusType ActivateTask(TaskType TaskID)
@@ -101,7 +95,7 @@ StatusType ActivateTask(TaskType TaskID)
     {
         return Os_CheckAndReportError(Os_ActivateTask_Internal(TaskID));
     }
-    return OS_SVC_Call(SVC_Activatetask, (uint32)TaskID, 0UL, 0UL);
+    return OS_SVC_Call(SVC_Activatetask, (os_addr_t)TaskID, 0U, 0U);
 }
 
 StatusType TerminateTask(void)
@@ -117,7 +111,7 @@ StatusType TerminateTask(void)
         return Os_CheckAndReportError(E_OS_STATE);
     }
 
-    status = OS_SVC_Call(SVC_terminateTask, 0UL, 0UL, 0UL);
+    status = OS_SVC_Call(SVC_terminateTask, 0U, 0U, 0U);
     if (status != E_OK)
     {
         return status;
@@ -143,7 +137,7 @@ StatusType ChainTask(TaskType TaskID)
         return Os_CheckAndReportError(E_OS_STATE);
     }
 
-    status = OS_SVC_Call(SVC_ChainTask, (uint32)TaskID, 0UL, 0UL);
+    status = OS_SVC_Call(SVC_ChainTask, (os_addr_t)TaskID, 0U, 0U);
     if (status != E_OK)
     {
         return status;
@@ -162,7 +156,7 @@ StatusType GetTaskID(TaskRefType TaskID)
     {
         return Os_CheckAndReportError(Os_GetTaskID_Internal(TaskID));
     }
-    return OS_SVC_Call(SVC_GetTaskID, (uint32)TaskID, 0UL, 0UL);
+    return OS_SVC_Call(SVC_GetTaskID, (os_addr_t)TaskID, 0U, 0U);
 }
 
 StatusType TaskWait(TaskType TaskID, uint32 NoTicks)
@@ -171,7 +165,7 @@ StatusType TaskWait(TaskType TaskID, uint32 NoTicks)
     {
         return Os_CheckAndReportError(E_OS_CALLEVEL);
     }
-    return OS_SVC_Call(SVC_TaskWaitingTime, (uint32)TaskID, NoTicks, 0UL);
+    return OS_SVC_Call(SVC_TaskWaitingTime, (os_addr_t)TaskID, (os_addr_t)NoTicks, 0U);
 }
 
 StatusType Os_Delay(uint32 NoTicks)
@@ -210,9 +204,11 @@ void StartOS(AppModeType Mode)
 StatusType Start_OS(void)
 {
     uint8 iterator = 0U;
+    uint8 t = 0U;
     StatusType Error_Status = E_OK;
 
     if ((NumberOfConfiguredTasks > MAX_TASKS) ||
+        (NumberOfConfiguredResources > OS_MAX_RESOURCES) ||
         (NumberOfConfiguredCounters > OS_MAX_COUNTERS) ||
         (NumberOfConfiguredAlarms > OS_MAX_ALARMS) ||
         (NumberOfConfiguredScheduleTables > OS_MAX_SCHEDULE_TABLES))
@@ -221,6 +217,20 @@ StatusType Start_OS(void)
     }
 
     OS_Control.OSmodeID = OSsuspend;
+    OS_Control.FirstTaskLaunched = 0U;
+    OS_Control.ReadyBitmap = 0UL;
+    OS_Control.NoOfActiveTasks = 0UL;
+
+    for (t = 0U; t < MAX_TASKS; t++)
+    {
+        OS_Control.TaskByID[t] = NULL_PTR;
+    }
+    for (t = 0U; t < OS_MAX_PRIORITIES; t++)
+    {
+        OS_Control.ReadyHead[t] = NULL_PTR;
+        OS_Control.ReadyTail[t] = NULL_PTR;
+    }
+
     Error_Status = MYRTOS_Create_MainStack();
     if (Error_Status != E_OK)
     {
@@ -229,11 +239,7 @@ StatusType Start_OS(void)
 
     if (FIFO_init(&READY_QUEUE, READY_QUEUE_FIFO, MAX_TASKS) != FIFO_NO_ERROR)
     {
-        OS_DisableIRQ();
-        for (;;)
-        {
-            /* fatal init error */
-        }
+        return E_OS_STATE;
     }
 
     /* Initialize configured OSEK/AUTOSAR counters */
@@ -277,17 +283,31 @@ StatusType Start_OS(void)
     {
         Task_ref* NewTask = &TasksPool[iterator];
 
+        if (TaskConfigTable[iterator].Priority >= OS_MAX_PRIORITIES)
+        {
+            return E_OS_VALUE;
+        }
+
         Os_CopyTaskName(NewTask->TaskName, TaskConfigTable[iterator].TaskName, OS_TASK_NAME_MAX_LEN);
-        NewTask->priority     = TaskConfigTable[iterator].Priority;
-        NewTask->p_TaskEntry  = TaskConfigTable[iterator].TaskEntry;
-        NewTask->Stack_Size   = TaskConfigTable[iterator].StackSize;
-        NewTask->TaskClass    = TaskConfigTable[iterator].Class;
-        NewTask->SchedType    = TaskConfigTable[iterator].SchedType;
-        NewTask->HeldResCount = 0U;
-        NewTask->HeldResHead  = NULL_PTR;
-        NewTask->EventsSet    = 0UL;
-        NewTask->EventsWait   = 0UL;
-        NewTask->Restarted    = 0U;
+        NewTask->priority                  = TaskConfigTable[iterator].Priority;
+        NewTask->basePriority              = TaskConfigTable[iterator].Priority;
+        NewTask->p_TaskEntry               = TaskConfigTable[iterator].TaskEntry;
+        NewTask->Stack_Size                = TaskConfigTable[iterator].StackSize;
+        NewTask->TaskClass                 = TaskConfigTable[iterator].Class;
+        NewTask->SchedType                 = TaskConfigTable[iterator].SchedType;
+        NewTask->HeldResCount              = 0U;
+        NewTask->HeldResHead               = NULL_PTR;
+        NewTask->EventsSet                 = 0UL;
+        NewTask->EventsWait                = 0UL;
+        NewTask->Restarted                 = 0U;
+        NewTask->NextReady                 = NULL_PTR;
+        NewTask->IrqAllDisabled            = 0U;
+        NewTask->IrqSuspendAllCnt          = 0U;
+        NewTask->IrqSuspendOSCnt           = 0U;
+        NewTask->IrqAllSavedBasepri        = 0UL;
+        NewTask->IrqSuspendAllSavedBasepri = 0UL;
+        NewTask->IrqSuspendOSSavedBasepri  = 0UL;
+        NewTask->CurrentBasepri            = 0UL;
 
         if (NewTask->TaskClass == TASK_BASIC)
         {
@@ -310,12 +330,38 @@ StatusType Start_OS(void)
         }
     }
 
+    /* Initialize configured OSEK resources and verify ceiling priorities */
+    for (iterator = 0U; iterator < NumberOfConfiguredResources; iterator++)
+    {
+        uint8 ceiling = ResourceConfigTable[iterator].CeilingPriority;
+        uint32 mask   = ResourceConfigTable[iterator].AccessMask;
+
+        if (ceiling >= OS_MAX_PRIORITIES)
+        {
+            return E_OS_VALUE;
+        }
+
+        /* Verify ceiling covers every task authorized to acquire this resource */
+        for (t = 0U; t < NumberOfConfiguredTasks; t++)
+        {
+            if (((mask & (1UL << t)) != 0UL) && (TasksPool[t].basePriority > ceiling))
+            {
+                return E_OS_VALUE;
+            }
+        }
+
+        OsResources[iterator].CeilingPriority  = ceiling;
+        OsResources[iterator].AccessMask       = mask;
+        OsResources[iterator].Owner            = NULL_PTR;
+        OsResources[iterator].PreviousPriority = 0U;
+        OsResources[iterator].PrevRes          = NULL_PTR;
+    }
+
     /* Start OS sequence */
     OS_Control.OSmodeID = OsRunning;
     OS_Control.CurrentTask = IDLE_Task;
     OS_Control.CurrentTask->TaskState = RUNNING;
 
-    MYRTOS_Update_Sch_teble();
     Decide_whatNext();
     if (OS_Control.NextTask != NULL_PTR)
     {
@@ -327,30 +373,29 @@ StatusType Start_OS(void)
     PreTaskHook();
 
     HW_Init();
-    Start_Ticker();
-
+    /* Ticker is started inside SVC_StartOS right before OS_LaunchFirstTask (eliminates boot race) */
     MYRTOS_OS_SVC_Set(SVC_StartOS);
 
     ShutdownOS(E_OS_ILLEGAL);
     return E_OS_ILLEGAL;
 }
 
-StatusType GetResource(Resource_t* Res)
+StatusType GetResource(ResourceType ResID)
 {
     if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        return Os_CheckAndReportError(Os_GetResource_Internal(Res));
+        return Os_CheckAndReportError(Os_GetResource_Internal(ResID));
     }
-    return OS_SVC_Call(SVC_AquireMutex, (uint32)Res, 0UL, 0UL);
+    return OS_SVC_Call(SVC_GetResource, (os_addr_t)ResID, 0U, 0U);
 }
 
-StatusType ReleaseResource(Resource_t* Res)
+StatusType ReleaseResource(ResourceType ResID)
 {
     if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        return Os_CheckAndReportError(Os_ReleaseResource_Internal(Res));
+        return Os_CheckAndReportError(Os_ReleaseResource_Internal(ResID));
     }
-    return OS_SVC_Call(SVC_ReleaseMutex, (uint32)Res, 0UL, 0UL);
+    return OS_SVC_Call(SVC_ReleaseResource, (os_addr_t)ResID, 0U, 0U);
 }
 
 void ShutdownOS(StatusType Error)
@@ -368,7 +413,7 @@ void ShutdownOS(StatusType Error)
     }
     else
     {
-        (void)OS_SVC_Call(SVC_ShutdownOS, (uint32)Error, 0UL, 0UL);
+        (void)OS_SVC_Call(SVC_ShutdownOS, (os_addr_t)Error, 0U, 0U);
         for (;;)
         {
             /* OS halted */
@@ -382,7 +427,7 @@ StatusType Schedule(void)
     {
         return Os_CheckAndReportError(E_OS_CALLEVEL);
     }
-    return OS_SVC_Call(SVC_Schedule, 0UL, 0UL, 0UL);
+    return OS_SVC_Call(SVC_Schedule, 0U, 0U, 0U);
 }
 
 /* ---- Events (ECC2) ---- */
@@ -393,7 +438,7 @@ StatusType SetEvent(TaskType TaskID, EventMaskType Mask)
     {
         return Os_CheckAndReportError(Os_SetEvent_Internal(TaskID, Mask));
     }
-    return OS_SVC_Call(SVC_SetEvent, (uint32)TaskID, (uint32)Mask, 0UL);
+    return OS_SVC_Call(SVC_SetEvent, (os_addr_t)TaskID, (os_addr_t)Mask, 0U);
 }
 
 StatusType ClearEvent(EventMaskType Mask)
@@ -402,7 +447,7 @@ StatusType ClearEvent(EventMaskType Mask)
     {
         return Os_CheckAndReportError(E_OS_CALLEVEL);
     }
-    return OS_SVC_Call(SVC_ClearEvent, (uint32)Mask, 0UL, 0UL);
+    return OS_SVC_Call(SVC_ClearEvent, (os_addr_t)Mask, 0U, 0U);
 }
 
 StatusType GetEvent(TaskType TaskID, EventMaskRefType Event)
@@ -411,7 +456,7 @@ StatusType GetEvent(TaskType TaskID, EventMaskRefType Event)
     {
         return Os_CheckAndReportError(Os_GetEvent_Internal(TaskID, Event));
     }
-    return OS_SVC_Call(SVC_GetEvent, (uint32)TaskID, (uint32)Event, 0UL);
+    return OS_SVC_Call(SVC_GetEvent, (os_addr_t)TaskID, (os_addr_t)Event, 0U);
 }
 
 StatusType WaitEvent(EventMaskType Mask)
@@ -420,7 +465,7 @@ StatusType WaitEvent(EventMaskType Mask)
     {
         return Os_CheckAndReportError(E_OS_CALLEVEL);
     }
-    return OS_SVC_Call(SVC_WaitEvent, (uint32)Mask, 0UL, 0UL);
+    return OS_SVC_Call(SVC_WaitEvent, (os_addr_t)Mask, 0U, 0U);
 }
 
 /* ---- Counters & Alarms ---- */
@@ -431,7 +476,7 @@ StatusType GetCounterValue(CounterType CounterID, TickRefType Value)
     {
         return Os_CheckAndReportError(Os_GetCounterValue_Internal(CounterID, Value));
     }
-    return OS_SVC_Call(SVC_GetCounterValue, (uint32)CounterID, (uint32)Value, 0UL);
+    return OS_SVC_Call(SVC_GetCounterValue, (os_addr_t)CounterID, (os_addr_t)Value, 0U);
 }
 
 StatusType GetElapsedValue(CounterType CounterID, TickRefType Value, TickRefType ElapsedValue)
@@ -440,7 +485,7 @@ StatusType GetElapsedValue(CounterType CounterID, TickRefType Value, TickRefType
     {
         return Os_CheckAndReportError(Os_GetElapsedValue_Internal(CounterID, Value, ElapsedValue));
     }
-    return OS_SVC_Call(SVC_GetElapsedValue, (uint32)CounterID, (uint32)Value, (uint32)ElapsedValue);
+    return OS_SVC_Call(SVC_GetElapsedValue, (os_addr_t)CounterID, (os_addr_t)Value, (os_addr_t)ElapsedValue);
 }
 
 StatusType IncrementCounter(CounterType CounterID)
@@ -449,7 +494,7 @@ StatusType IncrementCounter(CounterType CounterID)
     {
         return Os_CheckAndReportError(Os_IncrementCounter_Internal(CounterID));
     }
-    return OS_SVC_Call(SVC_IncrementCounter, (uint32)CounterID, 0UL, 0UL);
+    return OS_SVC_Call(SVC_IncrementCounter, (os_addr_t)CounterID, 0U, 0U);
 }
 
 StatusType GetAlarmBase(AlarmType AlarmID, AlarmBaseRefType Info)
@@ -458,7 +503,7 @@ StatusType GetAlarmBase(AlarmType AlarmID, AlarmBaseRefType Info)
     {
         return Os_CheckAndReportError(Os_GetAlarmBase_Internal(AlarmID, Info));
     }
-    return OS_SVC_Call(SVC_GetAlarmBase, (uint32)AlarmID, (uint32)Info, 0UL);
+    return OS_SVC_Call(SVC_GetAlarmBase, (os_addr_t)AlarmID, (os_addr_t)Info, 0U);
 }
 
 StatusType GetAlarm(AlarmType AlarmID, TickRefType Tick)
@@ -467,7 +512,7 @@ StatusType GetAlarm(AlarmType AlarmID, TickRefType Tick)
     {
         return Os_CheckAndReportError(Os_GetAlarm_Internal(AlarmID, Tick));
     }
-    return OS_SVC_Call(SVC_GetAlarm, (uint32)AlarmID, (uint32)Tick, 0UL);
+    return OS_SVC_Call(SVC_GetAlarm, (os_addr_t)AlarmID, (os_addr_t)Tick, 0U);
 }
 
 StatusType SetRelAlarm(AlarmType AlarmID, TickType increment, TickType cycle)
@@ -476,7 +521,7 @@ StatusType SetRelAlarm(AlarmType AlarmID, TickType increment, TickType cycle)
     {
         return Os_CheckAndReportError(Os_SetRelAlarm_Internal(AlarmID, increment, cycle));
     }
-    return OS_SVC_Call(SVC_SetRelAlarm, (uint32)AlarmID, (uint32)increment, (uint32)cycle);
+    return OS_SVC_Call(SVC_SetRelAlarm, (os_addr_t)AlarmID, (os_addr_t)increment, (os_addr_t)cycle);
 }
 
 StatusType SetAbsAlarm(AlarmType AlarmID, TickType start, TickType cycle)
@@ -485,7 +530,7 @@ StatusType SetAbsAlarm(AlarmType AlarmID, TickType start, TickType cycle)
     {
         return Os_CheckAndReportError(Os_SetAbsAlarm_Internal(AlarmID, start, cycle));
     }
-    return OS_SVC_Call(SVC_SetAbsAlarm, (uint32)AlarmID, (uint32)start, (uint32)cycle);
+    return OS_SVC_Call(SVC_SetAbsAlarm, (os_addr_t)AlarmID, (os_addr_t)start, (os_addr_t)cycle);
 }
 
 StatusType CancelAlarm(AlarmType AlarmID)
@@ -494,7 +539,7 @@ StatusType CancelAlarm(AlarmType AlarmID)
     {
         return Os_CheckAndReportError(Os_CancelAlarm_Internal(AlarmID));
     }
-    return OS_SVC_Call(SVC_CancelAlarm, (uint32)AlarmID, 0UL, 0UL);
+    return OS_SVC_Call(SVC_CancelAlarm, (os_addr_t)AlarmID, 0U, 0U);
 }
 
 /* ---- Schedule Tables (AUTOSAR SC1) ---- */
@@ -505,7 +550,7 @@ StatusType StartScheduleTableRel(ScheduleTableType ScheduleTableID, TickType Off
     {
         return Os_CheckAndReportError(Os_StartScheduleTableRel_Internal(ScheduleTableID, Offset));
     }
-    return OS_SVC_Call(SVC_StartScheduleTableRel, (uint32)ScheduleTableID, (uint32)Offset, 0UL);
+    return OS_SVC_Call(SVC_StartScheduleTableRel, (os_addr_t)ScheduleTableID, (os_addr_t)Offset, 0U);
 }
 
 StatusType StartScheduleTableAbs(ScheduleTableType ScheduleTableID, TickType Start)
@@ -514,7 +559,7 @@ StatusType StartScheduleTableAbs(ScheduleTableType ScheduleTableID, TickType Sta
     {
         return Os_CheckAndReportError(Os_StartScheduleTableAbs_Internal(ScheduleTableID, Start));
     }
-    return OS_SVC_Call(SVC_StartScheduleTableAbs, (uint32)ScheduleTableID, (uint32)Start, 0UL);
+    return OS_SVC_Call(SVC_StartScheduleTableAbs, (os_addr_t)ScheduleTableID, (os_addr_t)Start, 0U);
 }
 
 StatusType StopScheduleTable(ScheduleTableType ScheduleTableID)
@@ -523,7 +568,7 @@ StatusType StopScheduleTable(ScheduleTableType ScheduleTableID)
     {
         return Os_CheckAndReportError(Os_StopScheduleTable_Internal(ScheduleTableID));
     }
-    return OS_SVC_Call(SVC_StopScheduleTable, (uint32)ScheduleTableID, 0UL, 0UL);
+    return OS_SVC_Call(SVC_StopScheduleTable, (os_addr_t)ScheduleTableID, 0U, 0U);
 }
 
 StatusType NextScheduleTable(ScheduleTableType ScheduleTableID_From,
@@ -535,9 +580,9 @@ StatusType NextScheduleTable(ScheduleTableType ScheduleTableID_From,
                                                                     ScheduleTableID_To));
     }
     return OS_SVC_Call(SVC_NextScheduleTable,
-                       (uint32)ScheduleTableID_From,
-                       (uint32)ScheduleTableID_To,
-                       0UL);
+                       (os_addr_t)ScheduleTableID_From,
+                       (os_addr_t)ScheduleTableID_To,
+                       0U);
 }
 
 StatusType GetScheduleTableStatus(ScheduleTableType ScheduleTableID,
@@ -549,66 +594,81 @@ StatusType GetScheduleTableStatus(ScheduleTableType ScheduleTableID,
                                                                          ScheduleStatus));
     }
     return OS_SVC_Call(SVC_GetScheduleTableStatus,
-                       (uint32)ScheduleTableID,
-                       (uint32)ScheduleStatus,
-                       0UL);
+                       (os_addr_t)ScheduleTableID,
+                       (os_addr_t)ScheduleStatus,
+                       0U);
 }
 
-/* ---- Interrupt Control Services ----
- * Note: On Cortex-M3/M4 these modify PRIMASK directly (effective in privileged mode / ISRs).
- */
+/* ---- Interrupt Control Services (routed through SVC from unprivileged tasks) ---- */
+
 void DisableAllInterrupts(void)
 {
-    s_all_irq_primask = OS_EnterCritical();
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
+    {
+        Os_DisableAllInterrupts_Internal();
+    }
+    else
+    {
+        (void)OS_SVC_Call(SVC_DisableAllInterrupts, 0U, 0U, 0U);
+    }
 }
 
 void EnableAllInterrupts(void)
 {
-    OS_ExitCritical(s_all_irq_primask);
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
+    {
+        Os_EnableAllInterrupts_Internal();
+    }
+    else
+    {
+        (void)OS_SVC_Call(SVC_EnableAllInterrupts, 0U, 0U, 0U);
+    }
 }
 
 void SuspendAllInterrupts(void)
 {
-    uint32 pm = OS_EnterCritical();
-
-    if (s_suspend_all_cnt == 0UL)
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        s_suspend_all_primask = pm;
+        Os_SuspendAllInterrupts_Internal();
     }
-    s_suspend_all_cnt++;
+    else
+    {
+        (void)OS_SVC_Call(SVC_SuspendAllInterrupts, 0U, 0U, 0U);
+    }
 }
 
 void ResumeAllInterrupts(void)
 {
-    if (s_suspend_all_cnt > 0UL)
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        s_suspend_all_cnt--;
-        if (s_suspend_all_cnt == 0UL)
-        {
-            OS_ExitCritical(s_suspend_all_primask);
-        }
+        Os_ResumeAllInterrupts_Internal();
+    }
+    else
+    {
+        (void)OS_SVC_Call(SVC_ResumeAllInterrupts, 0U, 0U, 0U);
     }
 }
 
 void SuspendOSInterrupts(void)
 {
-    uint32 pm = OS_EnterCritical();
-
-    if (s_suspend_os_cnt == 0UL)
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        s_suspend_os_primask = pm;
+        Os_SuspendOSInterrupts_Internal();
     }
-    s_suspend_os_cnt++;
+    else
+    {
+        (void)OS_SVC_Call(SVC_SuspendOSInterrupts, 0U, 0U, 0U);
+    }
 }
 
 void ResumeOSInterrupts(void)
 {
-    if (s_suspend_os_cnt > 0UL)
+    if ((OS_GetIPSR() != 0UL) || (OS_Control.OSmodeID != OsRunning))
     {
-        s_suspend_os_cnt--;
-        if (s_suspend_os_cnt == 0UL)
-        {
-            OS_ExitCritical(s_suspend_os_primask);
-        }
+        Os_ResumeOSInterrupts_Internal();
+    }
+    else
+    {
+        (void)OS_SVC_Call(SVC_ResumeOSInterrupts, 0U, 0U, 0U);
     }
 }

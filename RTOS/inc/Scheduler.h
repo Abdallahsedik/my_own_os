@@ -12,6 +12,8 @@
 #include "Os_Types.h"
 
 #define MAX_TASKS                (16U)         /* max number of tasks */
+#define OS_MAX_PRIORITIES        (32U)         /* priorities 0..31 (higher = higher priority, Idle = 0) */
+#define OS_MAX_RESOURCES         (8U)          /* max number of configured OSEK resources */
 #define OS_MAX_COUNTERS          (2U)          /* max number of OSEK/AUTOSAR counters */
 #define OS_MAX_ALARMS            (8U)          /* max number of OSEK/AUTOSAR alarms */
 #define OS_MAX_SCHEDULE_TABLES   (4U)          /* max number of AUTOSAR SC1 schedule tables */
@@ -19,13 +21,15 @@
 #define OS_IDLE_PRIORITY         (0U)          /* OSEK: lowest priority = 0, higher number = higher priority */
 #define OS_TASK_NAME_MAX_LEN     (30U)
 
+#define OS_INVALID_RESOURCE      ((ResourceType)0xFFU)
+
 typedef enum
 {
     SVC_Activatetask = 0,
     SVC_terminateTask,
     SVC_TaskWaitingTime,
-    SVC_AquireMutex,
-    SVC_ReleaseMutex,
+    SVC_GetResource,
+    SVC_ReleaseResource,
     SVC_Schedule,
     SVC_StartOS,
     SVC_ShutdownOS,
@@ -47,7 +51,13 @@ typedef enum
     SVC_StartScheduleTableAbs,
     SVC_StopScheduleTable,
     SVC_NextScheduleTable,
-    SVC_GetScheduleTableStatus
+    SVC_GetScheduleTableStatus,
+    SVC_DisableAllInterrupts,
+    SVC_EnableAllInterrupts,
+    SVC_SuspendAllInterrupts,
+    SVC_ResumeAllInterrupts,
+    SVC_SuspendOSInterrupts,
+    SVC_ResumeOSInterrupts
 } SVC_ID;
 
 typedef enum
@@ -61,6 +71,18 @@ typedef enum
     FULL_PREEMPTIVE = 0,
     NON_PREEMPTIVE  = 1
 } SchedulingType_t;
+
+typedef enum
+{
+    Enable  = 0,
+    Disable = 1
+} OS_BlockingState_t;
+
+typedef enum
+{
+    OSsuspend = 0,
+    OsRunning = 1
+} OS_Mode_t;
 
 typedef struct Resource_t Resource_t;
 
@@ -77,49 +99,64 @@ typedef struct Task_ref
     EventMaskType    EventsWait;       /* OSEK events this task is waiting for */
     SchedulingType_t SchedType;        /* pre-compile config */
     uint32           Stack_Size;
-    uint8            priority;         /* OSEK: higher number = higher priority (Idle = 0) */
+    uint8            priority;         /* current effective priority (Idle = 0) */
+    uint8            basePriority;     /* configured static priority */
     void           (*p_TaskEntry)(void); /* pointer to Task C Function */
     uint8            AutoStart;
-    uint32           _S_PSP_Task;
-    uint32           _E_PSP_Task;
+    os_addr_t        _S_PSP_Task;
+    os_addr_t        _E_PSP_Task;
     uint32*          Current_PSP;
     char             TaskName[OS_TASK_NAME_MAX_LEN];
     TaskStateType    TaskState;
+    struct Task_ref* NextReady;        /* intrusive ready-list link (per priority) */
     struct
     {
-        enum
-        {
-            Enable  = 0,
-            Disable = 1
-        } Blocking;
-        uint32 Ticks_Count;
+        OS_BlockingState_t Blocking;
+        uint32             Ticks_Count;
     } TimingWaiting;
+    /* Per-task interrupt control state (prevents cross-task Resume corruption) */
+    uint8            IrqAllDisabled;
+    uint8            IrqSuspendAllCnt;
+    uint8            IrqSuspendOSCnt;
+    uint32           IrqAllSavedBasepri;
+    uint32           IrqSuspendAllSavedBasepri;
+    uint32           IrqSuspendOSSavedBasepri;
+    uint32           CurrentBasepri;
 } Task_ref;
 
 typedef struct
 {
-    Task_ref* OSTasks[MAX_TASKS];   /* Sch. Table */
-    uint32    _S_MSP_Task;
-    uint32    _E_MSP_Task;
-    uint32    PSP_Task_Locator;
-    uint32    NoOfActiveTasks;
-    Task_ref* CurrentTask;
-    Task_ref* NextTask;
-    enum
-    {
-        OSsuspend = 0,
-        OsRunning = 1
-    } OSmodeID;
+    Task_ref*        OSTasks[MAX_TASKS];            /* task table in creation order */
+    Task_ref*        TaskByID[MAX_TASKS];           /* O(1) lookup by TaskID */
+    Task_ref*        ReadyHead[OS_MAX_PRIORITIES];  /* per-priority FIFO ready list head */
+    Task_ref*        ReadyTail[OS_MAX_PRIORITIES];  /* per-priority FIFO ready list tail */
+    uint32           ReadyBitmap;                   /* bit p set iff ReadyHead[p] != NULL */
+    os_addr_t        _S_MSP_Task;
+    os_addr_t        _E_MSP_Task;
+    os_addr_t        PSP_Task_Locator;
+    uint32           NoOfActiveTasks;
+    Task_ref*        CurrentTask;
+    Task_ref*        NextTask;
+    OS_Mode_t        OSmodeID;
+    volatile uint8   FirstTaskLaunched;             /* 0 until OS_LaunchFirstTask sets PSP */
 } OS_Control_t;
 extern OS_Control_t OS_Control;
 
 struct Resource_t
 {
     uint8       CeilingPriority;   /* OSEK: highest priority of tasks using this resource */
+    uint32      AccessMask;        /* bitmask of TaskIDs authorized to acquire this resource */
     Task_ref*   Owner;
     uint8       PreviousPriority;  /* owner's original priority before ceiling boost */
     Resource_t* PrevRes;           /* previous held resource for LIFO release order */
 };
+
+/* Compile-time config for resources */
+typedef struct
+{
+    uint8  CeilingPriority;
+    uint32 AccessMask;             /* bit (1UL << TaskID) per authorized task */
+} ResourceConfig_t;
 
 /* ---- OSEK/AUTOSAR Counter & Alarm runtime state ---- */
 typedef struct
@@ -213,6 +250,9 @@ typedef struct
 extern const TaskConfig_t TaskConfigTable[];
 extern const uint8 NumberOfConfiguredTasks;
 
+extern const ResourceConfig_t ResourceConfigTable[];
+extern const uint8 NumberOfConfiguredResources;
+
 extern const CounterConfig_t CounterConfigTable[];
 extern const uint8 NumberOfConfiguredCounters;
 
@@ -223,9 +263,16 @@ extern const ScheduleTableConfig_t ScheduleTableConfigTable[];
 extern const uint8 NumberOfConfiguredScheduleTables;
 
 extern Task_ref TasksPool[MAX_TASKS];
+extern Resource_t OsResources[OS_MAX_RESOURCES];
 #define IDLE_Task   (&TasksPool[0])
 
-StatusType MYRTOS_Init(void);
+/* Hook diagnostic variables (inspectable in debugger) */
+extern volatile StatusType g_os_last_error;
+extern volatile uint32     g_os_error_count;
+extern volatile StatusType g_os_shutdown_error;
+extern volatile uint8      g_os_startup_called;
+extern volatile Task_ref*  LastOverflowedTask;
+
 StatusType MYRTOS_Create_task(Task_ref *TRef);
 void MYRTOS_Update_TasksWaitingTime(void);
 void MyRTOS_StackOverflowHook(Task_ref* FaultyTask);
@@ -235,15 +282,15 @@ StatusType MYRTOS_Create_MainStack(void);
 
 Task_ref* Os_GetTask(TaskType TaskID);
 void MYRTOS_OS_SVC_Set(SVC_ID svc_id);
-StatusType OS_SVC_Call(SVC_ID svc_id, uint32 arg0, uint32 arg1, uint32 arg2);
+StatusType OS_SVC_Call(SVC_ID svc_id, os_addr_t arg0, os_addr_t arg1, os_addr_t arg2);
 
 StatusType Os_ActivateTask_Internal(TaskType TaskID);
 StatusType Os_TerminateTask_Internal(void);
 StatusType Os_ChainTask_Internal(TaskType TaskID);
 StatusType Os_GetTaskID_Internal(TaskRefType TaskID);
 StatusType Os_TaskWait_Internal(TaskType TaskID, uint32 NoTicks);
-StatusType Os_GetResource_Internal(Resource_t* Res);
-StatusType Os_ReleaseResource_Internal(Resource_t* Res);
+StatusType Os_GetResource_Internal(ResourceType ResID);
+StatusType Os_ReleaseResource_Internal(ResourceType ResID);
 StatusType Os_Schedule_Internal(void);
 StatusType Os_SetEvent_Internal(TaskType TaskID, EventMaskType Mask);
 StatusType Os_ClearEvent_Internal(EventMaskType Mask);
@@ -266,9 +313,16 @@ StatusType Os_NextScheduleTable_Internal(ScheduleTableType ScheduleTableID_From,
 StatusType Os_GetScheduleTableStatus_Internal(ScheduleTableType ScheduleTableID,
                                               ScheduleTableStatusRefType ScheduleStatus);
 
+void Os_DisableAllInterrupts_Internal(void);
+void Os_EnableAllInterrupts_Internal(void);
+void Os_SuspendAllInterrupts_Internal(void);
+void Os_ResumeAllInterrupts_Internal(void);
+void Os_SuspendOSInterrupts_Internal(void);
+void Os_ResumeOSInterrupts_Internal(void);
+
 void Decide_whatNext(void);
 void MyRtos_IDLE_Task(void);
-void OS_SVC(uint32 *Stack_Frame);
+void OS_SVC(os_addr_t *Stack_Frame);
 uint32 *Os_SwitchContext(uint32 *psp);
 
 /* OSEK/AUTOSAR Hooks (weak defaults provided in OS.c; override in application if needed) */

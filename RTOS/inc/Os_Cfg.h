@@ -8,11 +8,15 @@
 #ifndef OS_CFG_H_
 #define OS_CFG_H_
 
-/* Task IDs */
+/* Task IDs (validated by static assertions in Os_Cfg.c) */
 #define IDLE_ID                 (0U)
 #define TASK1_ID                (1U)
 #define TASK2_ID                (2U)
 #define TASK3_ID                (3U)
+
+/* Resource IDs */
+#define OS_RES_0_ID             (0U)
+#define OS_RES_1_ID             (1U)
 
 /* Counter IDs */
 #define OS_COUNTER_SYS_ID       (0U)

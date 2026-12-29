@@ -22,6 +22,14 @@ uint8 Idle_task_LED = 0U;
 
 volatile Task_ref* LastOverflowedTask = NULL_PTR;
 
+/* Global ISR-level interrupt nesting state (used when called from ISR / pre-OS context) */
+static uint32 s_isr_all_saved_basepri     = 0UL;
+static uint8  s_isr_all_disabled          = 0U;
+static uint32 s_isr_sus_all_saved_basepri = 0UL;
+static uint8  s_isr_sus_all_cnt           = 0U;
+static uint32 s_isr_sus_os_saved_basepri  = 0UL;
+static uint8  s_isr_sus_os_cnt            = 0U;
+
 /* Overflow-safe counter addition: returns (base + offset) mod (maxval + 1) */
 static TickType Os_CounterAdd(TickType base, TickType offset, TickType maxval)
 {
@@ -44,23 +52,75 @@ static TickType Os_CounterDiff(TickType from, TickType to, TickType maxval)
     return (maxval - from) + to + 1UL;
 }
 
-static void Os_CopyName(char *dst, const char *src, uint32 max_len)
+/* Due-or-overdue check: true when 'current' has reached or passed 'target' mod (maxval + 1) */
+static boolean Os_IsTickDue(TickType current, TickType target, TickType maxval)
 {
-    uint32 i = 0UL;
+    TickType dist = Os_CounterDiff(target, current, maxval);
+    TickType half = (maxval / 2UL) + 1UL;
 
-    if ((dst == NULL_PTR) || (max_len == 0UL))
+    return (dist < half) ? TRUE : FALSE;
+}
+
+/* ---- O(1) Priority-Bitmap Ready Lists (higher priority number = higher priority) ---- */
+
+static void Os_ReadyEnqueue(Task_ref *task)
+{
+    uint8 p;
+
+    if ((task == NULL_PTR) || (task->priority >= OS_MAX_PRIORITIES))
     {
         return;
     }
-    if (src != NULL_PTR)
+
+    p = task->priority;
+    task->NextReady = NULL_PTR;
+
+    if (OS_Control.ReadyTail[p] != NULL_PTR)
     {
-        while ((i < (max_len - 1UL)) && (src[i] != '\0'))
-        {
-            dst[i] = src[i];
-            i++;
-        }
+        OS_Control.ReadyTail[p]->NextReady = task;
     }
-    dst[i] = '\0';
+    else
+    {
+        OS_Control.ReadyHead[p] = task;
+    }
+    OS_Control.ReadyTail[p] = task;
+    OS_Control.ReadyBitmap |= (1UL << p);
+}
+
+static Task_ref *Os_ReadyPeekHighest(void)
+{
+    uint32 highest_prio;
+
+    if (OS_Control.ReadyBitmap == 0UL)
+    {
+        return NULL_PTR;
+    }
+    highest_prio = 31UL - (uint32)__builtin_clz(OS_Control.ReadyBitmap);
+    return OS_Control.ReadyHead[highest_prio];
+}
+
+static Task_ref *Os_ReadyDequeueHighest(void)
+{
+    uint32 highest_prio;
+    Task_ref *task;
+
+    if (OS_Control.ReadyBitmap == 0UL)
+    {
+        return NULL_PTR;
+    }
+    highest_prio = 31UL - (uint32)__builtin_clz(OS_Control.ReadyBitmap);
+    task = OS_Control.ReadyHead[highest_prio];
+    if (task != NULL_PTR)
+    {
+        OS_Control.ReadyHead[highest_prio] = task->NextReady;
+        if (OS_Control.ReadyHead[highest_prio] == NULL_PTR)
+        {
+            OS_Control.ReadyTail[highest_prio] = NULL_PTR;
+            OS_Control.ReadyBitmap &= ~(1UL << highest_prio);
+        }
+        task->NextReady = NULL_PTR;
+    }
+    return task;
 }
 
 void MyRtos_IDLE_Task(void)
@@ -83,11 +143,11 @@ static void Os_TaskExit(void)
 
 StatusType MYRTOS_Create_MainStack(void)
 {
-    OS_Control._S_MSP_Task = (uint32)&_estack;
-    OS_Control._E_MSP_Task = (OS_Control._S_MSP_Task - MainStackSize);
-    OS_Control.PSP_Task_Locator = (OS_Control._E_MSP_Task - 8UL) & ~7UL;
+    OS_Control._S_MSP_Task = (os_addr_t)&_estack;
+    OS_Control._E_MSP_Task = (OS_Control._S_MSP_Task - (os_addr_t)MainStackSize);
+    OS_Control.PSP_Task_Locator = (OS_Control._E_MSP_Task - (os_addr_t)8U) & ~(os_addr_t)7U;
 
-    if (OS_Control._E_MSP_Task < ((uint32)&_end + RESERVED_HEAP_STACK))
+    if (OS_Control._E_MSP_Task < ((os_addr_t)&_end + (os_addr_t)RESERVED_HEAP_STACK))
     {
         return E_OS_STACKFAULT;
     }
@@ -95,6 +155,12 @@ StatusType MYRTOS_Create_MainStack(void)
     return E_OK;
 }
 
+/*
+ * Initial task stack layout (high address -> low address):
+ *   Hardware frame: xPSR, PC, LR, R12, R3, R2, R1, R0  (8 words)
+ *   Software frame: R11, R10, R9, R8, R7, R6, R5, R4   (8 words)
+ *   EXC_RETURN:     0xFFFFFFFD (Thread mode, PSP, basic frame) (1 word)
+ */
 StatusType MyRTOS_Create_TaskStack(Task_ref* Tref)
 {
     uint32 j;
@@ -107,7 +173,7 @@ StatusType MyRTOS_Create_TaskStack(Task_ref* Tref)
     /* Place stack overflow guard word at bottom of task stack */
     *((uint32 *)Tref->_E_PSP_Task) = OS_STACK_CANARY;
 
-    Tref->Current_PSP = (uint32 *)(Tref->_S_PSP_Task & ~7UL);
+    Tref->Current_PSP = (uint32 *)(Tref->_S_PSP_Task & ~(os_addr_t)7U);
 
     Tref->Current_PSP--;
     if (Tref->Current_PSP <= (uint32 *)Tref->_E_PSP_Task)
@@ -121,15 +187,16 @@ StatusType MyRTOS_Create_TaskStack(Task_ref* Tref)
     {
         return E_OS_STACKFAULT;
     }
-    *(Tref->Current_PSP) = (uint32)Tref->p_TaskEntry;  /* PC */
+    *(Tref->Current_PSP) = (uint32)(os_addr_t)Tref->p_TaskEntry;  /* PC */
 
     Tref->Current_PSP--;
     if (Tref->Current_PSP <= (uint32 *)Tref->_E_PSP_Task)
     {
         return E_OS_STACKFAULT;
     }
-    *(Tref->Current_PSP) = (uint32)Os_TaskExit;  /* LR */
+    *(Tref->Current_PSP) = (uint32)(os_addr_t)Os_TaskExit;  /* LR */
 
+    /* R12, R3, R2, R1, R0, R11..R4 (13 zero words) */
     for (j = 0UL; j < 13UL; j++)
     {
         Tref->Current_PSP--;
@@ -139,6 +206,14 @@ StatusType MyRTOS_Create_TaskStack(Task_ref* Tref)
         }
         *(Tref->Current_PSP) = 0UL;
     }
+
+    /* Initial per-task EXC_RETURN: Thread mode, PSP, no FPU extended frame */
+    Tref->Current_PSP--;
+    if (Tref->Current_PSP <= (uint32 *)Tref->_E_PSP_Task)
+    {
+        return E_OS_STACKFAULT;
+    }
+    *(Tref->Current_PSP) = 0xFFFFFFFDUL;
 
     return E_OK;
 }
@@ -156,30 +231,45 @@ StatusType MYRTOS_Create_task(Task_ref *TRef)
     {
         return E_OS_LIMIT;
     }
+    if (TRef->priority >= OS_MAX_PRIORITIES)
+    {
+        return E_OS_VALUE;
+    }
 
     aligned_size = (TRef->Stack_Size + 7UL) & ~7UL;
     TRef->Stack_Size = aligned_size;
     TRef->TimingWaiting.Blocking = Disable;
+    TRef->TimingWaiting.Ticks_Count = 0UL;
     TRef->HeldResCount = 0U;
     TRef->HeldResHead = NULL_PTR;
     TRef->EventsSet = 0UL;
     TRef->EventsWait = 0UL;
     TRef->Restarted = 0U;
+    TRef->NextReady = NULL_PTR;
+    TRef->basePriority = TRef->priority;
+    TRef->IrqAllDisabled = 0U;
+    TRef->IrqSuspendAllCnt = 0U;
+    TRef->IrqSuspendOSCnt = 0U;
+    TRef->IrqAllSavedBasepri = 0UL;
+    TRef->IrqSuspendAllSavedBasepri = 0UL;
+    TRef->IrqSuspendOSSavedBasepri = 0UL;
+    TRef->CurrentBasepri = 0UL;
 
     TRef->TaskID = (TaskType)OS_Control.NoOfActiveTasks;
-    TRef->_S_PSP_Task = OS_Control.PSP_Task_Locator & ~7UL;
-    TRef->_E_PSP_Task = (TRef->_S_PSP_Task - aligned_size);
-    if (TRef->_E_PSP_Task < ((uint32)&_end + RESERVED_HEAP_STACK))
+    TRef->_S_PSP_Task = OS_Control.PSP_Task_Locator & ~(os_addr_t)7U;
+    TRef->_E_PSP_Task = (TRef->_S_PSP_Task - (os_addr_t)aligned_size);
+    if (TRef->_E_PSP_Task < ((os_addr_t)&_end + (os_addr_t)RESERVED_HEAP_STACK))
     {
         return E_OS_STACKFAULT;
     }
-    OS_Control.PSP_Task_Locator = (TRef->_E_PSP_Task - 8UL) & ~7UL;
+    OS_Control.PSP_Task_Locator = (TRef->_E_PSP_Task - (os_addr_t)8U) & ~(os_addr_t)7U;
 
     Error_Status = MyRTOS_Create_TaskStack(TRef);
 
     if (Error_Status == E_OK)
     {
         OS_Control.OSTasks[OS_Control.NoOfActiveTasks] = TRef;
+        OS_Control.TaskByID[TRef->TaskID] = TRef;
         OS_Control.NoOfActiveTasks++;
         TRef->TaskState = SUSPENDED;
     }
@@ -191,26 +281,65 @@ void MyRTOS_StackOverflowHook(Task_ref* FaultyTask)
 {
     OS_DisableIRQ();
     LastOverflowedTask = FaultyTask;
+#if !defined(__HOST_TEST__)
+    g_os_fault_info.active     = 1UL;
+    g_os_fault_info.fault_type = OS_FAULT_STACK_OVERFLOW;
+    if (FaultyTask != NULL_PTR)
+    {
+        g_os_fault_info.psp = (uint32)(os_addr_t)FaultyTask->Current_PSP;
+    }
+    ShutdownHook(E_OS_STACKFAULT);
     for (;;)
     {
-        /* stack overflow trap */
+        /* stack overflow trap: inspect LastOverflowedTask and g_os_fault_info */
     }
+#else
+    ShutdownHook(E_OS_STACKFAULT);
+#endif
 }
 
 void MYRTOS_OS_SVC_Set(SVC_ID svc_id)
 {
-    (void)OS_SVC_Call(svc_id, 0UL, 0UL, 0UL);
+    (void)OS_SVC_Call(svc_id, 0U, 0U, 0U);
 }
 
+#if defined(__HOST_TEST__)
+/* Host simulation of SVC call: invokes OS_SVC directly with a synthetic stacked frame */
+StatusType OS_SVC_Call(SVC_ID svc_id, os_addr_t arg0, os_addr_t arg1, os_addr_t arg2)
+{
+    static uint8 svc_insn[2] = { 0U, 0xDFU };
+    os_addr_t frame[8];
+
+    svc_insn[0] = (uint8)svc_id;
+    frame[0] = arg0;
+    frame[1] = arg1;
+    frame[2] = arg2;
+    frame[3] = 0U;
+    frame[4] = 0U;
+    frame[5] = 0U;
+    frame[6] = (os_addr_t)&svc_insn[2];
+    frame[7] = 0x01000000U;
+
+    OS_SVC(frame);
+    return (StatusType)frame[0];
+}
+#else
 /*
  * Portable Cortex-M3 / Cortex-M4 SVC dispatcher:
  * Passes arg0..arg2 in r0..r2, returns StatusType from r0 (written to Stack_Frame[0] by OS_SVC).
  */
-StatusType OS_SVC_Call(SVC_ID svc_id, uint32 arg0, uint32 arg1, uint32 arg2)
+StatusType OS_SVC_Call(SVC_ID svc_id, os_addr_t arg0, os_addr_t arg1, os_addr_t arg2)
 {
-    register uint32 r0 __asm("r0") = arg0;
-    register uint32 r1 __asm("r1") = arg1;
-    register uint32 r2 __asm("r2") = arg2;
+#if defined(__CPPCHECK__)
+    (void)svc_id;
+    (void)arg0;
+    (void)arg1;
+    (void)arg2;
+    return E_OK;
+#else
+    register os_addr_t r0 __asm("r0") = arg0;
+    register os_addr_t r1 __asm("r1") = arg1;
+    register os_addr_t r2 __asm("r2") = arg2;
 
     switch (svc_id)
     {
@@ -223,10 +352,10 @@ StatusType OS_SVC_Call(SVC_ID svc_id, uint32 arg0, uint32 arg1, uint32 arg2)
     case SVC_TaskWaitingTime:
         __asm volatile("svc #0x02" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
         break;
-    case SVC_AquireMutex:
+    case SVC_GetResource:
         __asm volatile("svc #0x03" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
         break;
-    case SVC_ReleaseMutex:
+    case SVC_ReleaseResource:
         __asm volatile("svc #0x04" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
         break;
     case SVC_Schedule:
@@ -295,109 +424,52 @@ StatusType OS_SVC_Call(SVC_ID svc_id, uint32 arg0, uint32 arg1, uint32 arg2)
     case SVC_GetScheduleTableStatus:
         __asm volatile("svc #0x1A" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
         break;
+    case SVC_DisableAllInterrupts:
+        __asm volatile("svc #0x1B" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
+    case SVC_EnableAllInterrupts:
+        __asm volatile("svc #0x1C" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
+    case SVC_SuspendAllInterrupts:
+        __asm volatile("svc #0x1D" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
+    case SVC_ResumeAllInterrupts:
+        __asm volatile("svc #0x1E" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
+    case SVC_SuspendOSInterrupts:
+        __asm volatile("svc #0x1F" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
+    case SVC_ResumeOSInterrupts:
+        __asm volatile("svc #0x20" : "+r"(r0) : "r"(r1), "r"(r2) : "r3", "r12", "lr", "memory");
+        break;
     default:
-        r0 = (uint32)E_OS_NOFUNC;
+        r0 = (os_addr_t)E_OS_NOFUNC;
         break;
     }
 
     return (StatusType)r0;
+#endif
 }
+#endif
 
-StatusType MYRTOS_Init(void)
-{
-    StatusType Error_Status = E_OK;
-
-    OS_Control.OSmodeID = OSsuspend;
-    Error_Status = MYRTOS_Create_MainStack();
-    if (Error_Status != E_OK)
-    {
-        return Error_Status;
-    }
-
-    if (FIFO_init(&READY_QUEUE, READY_QUEUE_FIFO, MAX_TASKS) != FIFO_NO_ERROR)
-    {
-        OS_DisableIRQ();
-        for (;;)
-        {
-            /* fatal init error */
-        }
-    }
-
-    Os_CopyName(IDLE_Task->TaskName, "IdleTask", OS_TASK_NAME_MAX_LEN);
-    IDLE_Task->priority = OS_IDLE_PRIORITY;
-    IDLE_Task->p_TaskEntry = MyRtos_IDLE_Task;
-    IDLE_Task->Stack_Size = 304UL;
-
-    Error_Status = MYRTOS_Create_task(IDLE_Task);
-    return Error_Status;
-}
-
-/* OSEK priority order: descending (higher number = higher priority) */
-static void bubbleSort(void)
-{
-    uint32 i;
-    uint32 j;
-    uint32 n = OS_Control.NoOfActiveTasks;
-    Task_ref* temp;
-
-    if (n < 2UL)
-    {
-        return;
-    }
-    for (i = 0UL; i < (n - 1UL); i++)
-    {
-        for (j = 0UL; j < (n - i - 1UL); j++)
-        {
-            if (OS_Control.OSTasks[j]->priority < OS_Control.OSTasks[j + 1UL]->priority)
-            {
-                temp = OS_Control.OSTasks[j];
-                OS_Control.OSTasks[j] = OS_Control.OSTasks[j + 1UL];
-                OS_Control.OSTasks[j + 1UL] = temp;
-            }
-        }
-    }
-}
-
+/* Maintained for backwards compatibility; ready lists are now updated incrementally in O(1) */
 void MYRTOS_Update_Sch_teble(void)
 {
-    Task_ref *temp = NULL_PTR;
-    Task_ref *Ptask = NULL_PTR;
-    uint8 TopPriority = OS_IDLE_PRIORITY;
-    uint8 found = 0U;
-    uint32 iterator = 0UL;
+    uint32 i;
+    Task_ref *task;
 
-    bubbleSort();
-    while (FIFO_dequeue(&READY_QUEUE, &temp) != FIFO_EMPTY)
+    OS_Control.ReadyBitmap = 0UL;
+    for (i = 0UL; i < OS_MAX_PRIORITIES; i++)
     {
-        /* empty the queue */
+        OS_Control.ReadyHead[i] = NULL_PTR;
+        OS_Control.ReadyTail[i] = NULL_PTR;
     }
-
-    /* 1- find highest numeric priority among (READY or RUNNING) */
-    for (iterator = 0UL; iterator < OS_Control.NoOfActiveTasks; iterator++)
+    for (i = 0UL; i < OS_Control.NoOfActiveTasks; i++)
     {
-        Ptask = OS_Control.OSTasks[iterator];
-        if ((Ptask->TaskState == READY) || (Ptask->TaskState == RUNNING))
+        task = OS_Control.OSTasks[i];
+        if ((task != NULL_PTR) && (task->TaskState == READY))
         {
-            if ((found == 0U) || (Ptask->priority > TopPriority))
-            {
-                TopPriority = Ptask->priority;
-                found = 1U;
-            }
-        }
-    }
-
-    if (found == 0U)
-    {
-        return;
-    }
-
-    /* 2- enqueue only READY tasks with that highest priority */
-    for (iterator = 0UL; iterator < OS_Control.NoOfActiveTasks; iterator++)
-    {
-        Ptask = OS_Control.OSTasks[iterator];
-        if ((Ptask->TaskState == READY) && (Ptask->priority == TopPriority))
-        {
-            (void)FIFO_enqueue(&READY_QUEUE, Ptask);
+            Os_ReadyEnqueue(task);
         }
     }
 }
@@ -405,19 +477,26 @@ void MYRTOS_Update_Sch_teble(void)
 void Decide_whatNext(void)
 {
     Task_ref* Cur = OS_Control.CurrentTask;
-    uint8 SwitchNeeded = 0U;
+    Task_ref* Highest = NULL_PTR;
     Task_ref* Pick = NULL_PTR;
+    uint8 SwitchNeeded = 0U;
     uint32 primask = OS_EnterCritical();
+
+    if (Cur == NULL_PTR)
+    {
+        OS_ExitCritical(primask);
+        return;
+    }
 
     /* Allow a higher-priority task to override a pending NextTask before PendSV runs */
     if (OS_Control.NextTask != NULL_PTR)
     {
-        if ((READY_QUEUE.counter != 0UL) &&
-            ((*READY_QUEUE.head)->priority > OS_Control.NextTask->priority))
+        Highest = Os_ReadyPeekHighest();
+        if ((Highest != NULL_PTR) && (Highest->priority > OS_Control.NextTask->priority))
         {
             OS_Control.NextTask->TaskState = READY;
+            Os_ReadyEnqueue(OS_Control.NextTask);
             OS_Control.NextTask = NULL_PTR;
-            MYRTOS_Update_Sch_teble();
         }
         else
         {
@@ -434,11 +513,12 @@ void Decide_whatNext(void)
     }
 
     /* 2) Current task is not RUNNING or a higher-priority task is waiting */
+    Highest = Os_ReadyPeekHighest();
     if (Cur->TaskState != RUNNING)
     {
         SwitchNeeded = 1U;
     }
-    else if ((READY_QUEUE.counter != 0UL) && ((*READY_QUEUE.head)->priority > Cur->priority))
+    else if ((Highest != NULL_PTR) && (Highest->priority > Cur->priority))
     {
         SwitchNeeded = 1U;
     }
@@ -447,14 +527,19 @@ void Decide_whatNext(void)
         SwitchNeeded = 0U;
     }
 
-    if ((SwitchNeeded != 0U) && (FIFO_dequeue(&READY_QUEUE, &Pick) == FIFO_NO_ERROR))
+    if (SwitchNeeded != 0U)
     {
-        Pick->TaskState = RUNNING;
-        if ((Pick != Cur) && (Cur->TaskState == RUNNING))
+        Pick = Os_ReadyDequeueHighest();
+        if (Pick != NULL_PTR)
         {
-            Cur->TaskState = READY;
+            Pick->TaskState = RUNNING;
+            if ((Pick != Cur) && (Cur->TaskState == RUNNING))
+            {
+                Cur->TaskState = READY;
+                Os_ReadyEnqueue(Cur);
+            }
+            OS_Control.NextTask = Pick;
         }
-        OS_Control.NextTask = Pick;
     }
 
     OS_ExitCritical(primask);
@@ -494,8 +579,8 @@ StatusType Os_ActivateTask_Internal(TaskType TaskID)
 
     Task->ActivationCount = 1U;
     Task->TaskState = READY;
+    Os_ReadyEnqueue(Task);
 
-    MYRTOS_Update_Sch_teble();
     if (OS_Control.OSmodeID == OsRunning)
     {
         Decide_whatNext();
@@ -521,6 +606,12 @@ StatusType Os_TerminateTask_Internal(void)
         return E_OS_RESOURCE;
     }
 
+    if (Cur->TaskClass == TASK_EXTENDED)
+    {
+        Cur->EventsSet  = 0UL;
+        Cur->EventsWait = 0UL;
+    }
+
     if (Cur->TaskState == RUNNING)
     {
         Cur->TaskState = SUSPENDED;
@@ -541,10 +632,10 @@ StatusType Os_TerminateTask_Internal(void)
             }
             Cur->TaskState = READY;
             Cur->Restarted = 1U;
+            Os_ReadyEnqueue(Cur);
         }
     }
 
-    MYRTOS_Update_Sch_teble();
     if (OS_Control.OSmodeID == OsRunning)
     {
         Decide_whatNext();
@@ -589,7 +680,7 @@ StatusType Os_ChainTask_Internal(TaskType TaskID)
         }
         Cur->TaskState = READY;
         Cur->Restarted = 1U;
-        MYRTOS_Update_Sch_teble();
+        Os_ReadyEnqueue(Cur);
         if (OS_Control.OSmodeID == OsRunning)
         {
             Decide_whatNext();
@@ -629,7 +720,7 @@ StatusType Os_GetTaskID_Internal(TaskRefType TaskID)
     return E_OK;
 }
 
-/* Strict OSEK ECC2: a task may only wait/block itself */
+/* Self-only timing delay helper (usable by both Basic and Extended tasks) */
 StatusType Os_TaskWait_Internal(TaskType TaskID, uint32 NoTicks)
 {
     Task_ref* Task = Os_GetTask(TaskID);
@@ -650,10 +741,6 @@ StatusType Os_TaskWait_Internal(TaskType TaskID, uint32 NoTicks)
     {
         return E_OS_STATE;
     }
-    if (Task->TaskClass != TASK_EXTENDED)
-    {
-        return E_OS_ACCESS;
-    }
     if (Task != OS_Control.CurrentTask)
     {
         return E_OS_ACCESS;
@@ -667,7 +754,6 @@ StatusType Os_TaskWait_Internal(TaskType TaskID, uint32 NoTicks)
     Task->TimingWaiting.Ticks_Count = NoTicks;
     Task->TaskState = WAITING;
 
-    MYRTOS_Update_Sch_teble();
     Decide_whatNext();
     if (OS_Control.NextTask != NULL_PTR)
     {
@@ -678,17 +764,29 @@ StatusType Os_TaskWait_Internal(TaskType TaskID, uint32 NoTicks)
 
 /* ---- Resource Management (OSEK Priority Ceiling: higher number = higher priority) ---- */
 
-StatusType Os_GetResource_Internal(Resource_t* Res)
+StatusType Os_GetResource_Internal(ResourceType ResID)
 {
     Task_ref* Cur = OS_Control.CurrentTask;
+    Resource_t* Res;
 
-    if ((Res == NULL_PTR) || (Cur == NULL_PTR))
+    if ((ResID >= NumberOfConfiguredResources) || (Cur == NULL_PTR))
     {
         return E_OS_ID;
     }
+    Res = &OsResources[ResID];
+
+    /* OSEK OS 2.2.3: return E_OS_ACCESS if already occupied, unauthorized, or prio > ceiling */
     if (Res->Owner != NULL_PTR)
     {
-        return E_OS_STATE;
+        return E_OS_ACCESS;
+    }
+    if ((Res->AccessMask != 0UL) && ((Res->AccessMask & (1UL << Cur->TaskID)) == 0UL))
+    {
+        return E_OS_ACCESS;
+    }
+    if (Cur->basePriority > Res->CeilingPriority)
+    {
+        return E_OS_ACCESS;
     }
 
     Res->Owner            = Cur;
@@ -706,17 +804,20 @@ StatusType Os_GetResource_Internal(Resource_t* Res)
     return E_OK;
 }
 
-StatusType Os_ReleaseResource_Internal(Resource_t* Res)
+StatusType Os_ReleaseResource_Internal(ResourceType ResID)
 {
     Task_ref* Cur = OS_Control.CurrentTask;
+    Resource_t* Res;
 
-    if ((Res == NULL_PTR) || (Cur == NULL_PTR))
+    if ((ResID >= NumberOfConfiguredResources) || (Cur == NULL_PTR))
     {
         return E_OS_ID;
     }
+    Res = &OsResources[ResID];
+
     if (Res->Owner != Cur)
     {
-        return E_OS_STATE;
+        return E_OS_NOFUNC;
     }
     if (Cur->HeldResHead != Res)
     {
@@ -729,7 +830,6 @@ StatusType Os_ReleaseResource_Internal(Resource_t* Res)
     Res->Owner = NULL_PTR;
     Res->PrevRes = NULL_PTR;
 
-    MYRTOS_Update_Sch_teble();
     if (OS_Control.OSmodeID == OsRunning)
     {
         Decide_whatNext();
@@ -761,7 +861,6 @@ StatusType Os_Schedule_Internal(void)
         return E_OK;
     }
 
-    MYRTOS_Update_Sch_teble();
     if (OS_Control.OSmodeID == OsRunning)
     {
         Saved = Cur->SchedType;
@@ -804,8 +903,8 @@ StatusType Os_SetEvent_Internal(TaskType TaskID, EventMaskType Mask)
         Task->TimingWaiting.Blocking = Disable;
         Task->TimingWaiting.Ticks_Count = 0UL;
         Task->TaskState = READY;
+        Os_ReadyEnqueue(Task);
 
-        MYRTOS_Update_Sch_teble();
         if (OS_Control.OSmodeID == OsRunning)
         {
             Decide_whatNext();
@@ -883,7 +982,6 @@ StatusType Os_WaitEvent_Internal(EventMaskType Mask)
         Cur->EventsWait = Mask;
         Cur->TaskState = WAITING;
 
-        MYRTOS_Update_Sch_teble();
         if (OS_Control.OSmodeID == OsRunning)
         {
             Decide_whatNext();
@@ -931,10 +1029,10 @@ static void Os_StartScheduleTableAt(ScheduleTableType TableID, TickType startTic
     ScheduleTable_t* st = &OsScheduleTables[TableID];
     const ScheduleTableConfig_t* cfg = &ScheduleTableConfigTable[TableID];
 
-    st->status       = SCHEDULETABLE_RUNNING;
-    st->startTick    = startTick;
+    st->status        = SCHEDULETABLE_RUNNING;
+    st->startTick     = startTick;
     st->nextExpiryIdx = 0U;
-    st->waitingFinal = 0U;
+    st->waitingFinal  = 0U;
 
     if ((cfg->numExpiryPoints > 0U) && (cfg->expiryPoints != NULL_PTR))
     {
@@ -961,7 +1059,7 @@ static void Os_ProcessScheduleTables(CounterType CounterID)
 
         if ((st->status == SCHEDULETABLE_RUNNING) &&
             (st->counterId == CounterID) &&
-            (st->nextExpiryTick == ctr->value))
+            (Os_IsTickDue(ctr->value, st->nextExpiryTick, ctr->maxallowedvalue) == TRUE))
         {
             if ((st->waitingFinal == 0U) &&
                 (cfg->expiryPoints != NULL_PTR) &&
@@ -1216,12 +1314,14 @@ StatusType Os_IncrementCounter_Internal(CounterType CounterID)
         ctr->value++;
     }
 
-    /* 1) Check all active alarms attached to this counter */
+    /* 1) Check all active alarms attached to this counter (due-or-overdue, wrap-safe) */
     for (i = 0U; i < NumberOfConfiguredAlarms; i++)
     {
         Alarm_t* alm = &OsAlarms[i];
 
-        if ((alm->active != 0U) && (alm->counterId == CounterID) && (alm->expiry == ctr->value))
+        if ((alm->active != 0U) &&
+            (alm->counterId == CounterID) &&
+            (Os_IsTickDue(ctr->value, alm->expiry, ctr->maxallowedvalue) == TRUE))
         {
             if (alm->cycle == 0UL)
             {
@@ -1366,17 +1466,175 @@ StatusType Os_CancelAlarm_Internal(AlarmType AlarmID)
     return E_OK;
 }
 
+/* ---- Per-Task Interrupt Control Services (privileged SVC, BASEPRI-based) ---- */
+
+void Os_DisableAllInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqAllDisabled == 0U)
+        {
+            cur->IrqAllSavedBasepri = OS_GetBASEPRI();
+            cur->IrqAllDisabled = 1U;
+            cur->CurrentBasepri = OS_BASEPRI_MASK_ALL;
+            OS_SetBASEPRI(OS_BASEPRI_MASK_ALL);
+        }
+    }
+    else
+    {
+        if (s_isr_all_disabled == 0U)
+        {
+            s_isr_all_saved_basepri = OS_GetBASEPRI();
+            s_isr_all_disabled = 1U;
+            OS_SetBASEPRI(OS_BASEPRI_MASK_ALL);
+        }
+    }
+}
+
+void Os_EnableAllInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqAllDisabled != 0U)
+        {
+            cur->IrqAllDisabled = 0U;
+            cur->CurrentBasepri = cur->IrqAllSavedBasepri;
+            OS_SetBASEPRI(cur->IrqAllSavedBasepri);
+        }
+    }
+    else
+    {
+        if (s_isr_all_disabled != 0U)
+        {
+            s_isr_all_disabled = 0U;
+            OS_SetBASEPRI(s_isr_all_saved_basepri);
+        }
+    }
+}
+
+void Os_SuspendAllInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqSuspendAllCnt == 0U)
+        {
+            cur->IrqSuspendAllSavedBasepri = OS_GetBASEPRI();
+            cur->CurrentBasepri = OS_BASEPRI_MASK_ALL;
+            OS_SetBASEPRI(OS_BASEPRI_MASK_ALL);
+        }
+        cur->IrqSuspendAllCnt++;
+    }
+    else
+    {
+        if (s_isr_sus_all_cnt == 0U)
+        {
+            s_isr_sus_all_saved_basepri = OS_GetBASEPRI();
+            OS_SetBASEPRI(OS_BASEPRI_MASK_ALL);
+        }
+        s_isr_sus_all_cnt++;
+    }
+}
+
+void Os_ResumeAllInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqSuspendAllCnt > 0U)
+        {
+            cur->IrqSuspendAllCnt--;
+            if (cur->IrqSuspendAllCnt == 0U)
+            {
+                cur->CurrentBasepri = cur->IrqSuspendAllSavedBasepri;
+                OS_SetBASEPRI(cur->IrqSuspendAllSavedBasepri);
+            }
+        }
+    }
+    else
+    {
+        if (s_isr_sus_all_cnt > 0U)
+        {
+            s_isr_sus_all_cnt--;
+            if (s_isr_sus_all_cnt == 0U)
+            {
+                OS_SetBASEPRI(s_isr_sus_all_saved_basepri);
+            }
+        }
+    }
+}
+
+void Os_SuspendOSInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqSuspendOSCnt == 0U)
+        {
+            cur->IrqSuspendOSSavedBasepri = OS_GetBASEPRI();
+            cur->CurrentBasepri = OS_BASEPRI_MASK_OS;
+            OS_SetBASEPRI(OS_BASEPRI_MASK_OS);
+        }
+        cur->IrqSuspendOSCnt++;
+    }
+    else
+    {
+        if (s_isr_sus_os_cnt == 0U)
+        {
+            s_isr_sus_os_saved_basepri = OS_GetBASEPRI();
+            OS_SetBASEPRI(OS_BASEPRI_MASK_OS);
+        }
+        s_isr_sus_os_cnt++;
+    }
+}
+
+void Os_ResumeOSInterrupts_Internal(void)
+{
+    Task_ref *cur = OS_Control.CurrentTask;
+
+    if ((OS_GetIPSR() == 0UL) && (cur != NULL_PTR))
+    {
+        if (cur->IrqSuspendOSCnt > 0U)
+        {
+            cur->IrqSuspendOSCnt--;
+            if (cur->IrqSuspendOSCnt == 0U)
+            {
+                cur->CurrentBasepri = cur->IrqSuspendOSSavedBasepri;
+                OS_SetBASEPRI(cur->IrqSuspendOSSavedBasepri);
+            }
+        }
+    }
+    else
+    {
+        if (s_isr_sus_os_cnt > 0U)
+        {
+            s_isr_sus_os_cnt--;
+            if (s_isr_sus_os_cnt == 0U)
+            {
+                OS_SetBASEPRI(s_isr_sus_os_saved_basepri);
+            }
+        }
+    }
+}
+
 /* Execute specific OS service in Handler mode (privileged).
  * Stack_Frame layout: r0, r1, r2, r3, r12, lr, pc, xpsr */
-void OS_SVC(uint32 *Stack_Frame)
+void OS_SVC(os_addr_t *Stack_Frame)
 {
     uint8 SVC_Number = 0U;
-    uint32 arg0 = Stack_Frame[0];
-    uint32 arg1 = Stack_Frame[1];
-    uint32 arg2 = Stack_Frame[2];
+    os_addr_t arg0 = Stack_Frame[0];
+    os_addr_t arg1 = Stack_Frame[1];
+    os_addr_t arg2 = Stack_Frame[2];
     StatusType ret = E_OK;
 
-    SVC_Number = *((const uint8 *)(((const uint8 *)Stack_Frame[6]) - 2UL));
+    SVC_Number = *((const uint8 *)(((const uint8 *)Stack_Frame[6]) - 2U));
 
     switch (SVC_Number)
     {
@@ -1387,18 +1645,20 @@ void OS_SVC(uint32 *Stack_Frame)
         ret = Os_TerminateTask_Internal();
         break;
     case SVC_TaskWaitingTime:
-        ret = Os_TaskWait_Internal((TaskType)arg0, arg1);
+        ret = Os_TaskWait_Internal((TaskType)arg0, (uint32)arg1);
         break;
-    case SVC_AquireMutex:
-        ret = Os_GetResource_Internal((Resource_t *)arg0);
+    case SVC_GetResource:
+        ret = Os_GetResource_Internal((ResourceType)arg0);
         break;
-    case SVC_ReleaseMutex:
-        ret = Os_ReleaseResource_Internal((Resource_t *)arg0);
+    case SVC_ReleaseResource:
+        ret = Os_ReleaseResource_Internal((ResourceType)arg0);
         break;
     case SVC_Schedule:
         ret = Os_Schedule_Internal();
         break;
     case SVC_StartOS:
+        OS_Control.FirstTaskLaunched = 1U;
+        Start_Ticker();
         OS_LaunchFirstTask(OS_Control.CurrentTask->Current_PSP, OS_Control._S_MSP_Task);
         break;
     case SVC_ShutdownOS:
@@ -1467,6 +1727,24 @@ void OS_SVC(uint32 *Stack_Frame)
     case SVC_GetScheduleTableStatus:
         ret = Os_GetScheduleTableStatus_Internal((ScheduleTableType)arg0, (ScheduleTableStatusRefType)arg1);
         break;
+    case SVC_DisableAllInterrupts:
+        Os_DisableAllInterrupts_Internal();
+        break;
+    case SVC_EnableAllInterrupts:
+        Os_EnableAllInterrupts_Internal();
+        break;
+    case SVC_SuspendAllInterrupts:
+        Os_SuspendAllInterrupts_Internal();
+        break;
+    case SVC_ResumeAllInterrupts:
+        Os_ResumeAllInterrupts_Internal();
+        break;
+    case SVC_SuspendOSInterrupts:
+        Os_SuspendOSInterrupts_Internal();
+        break;
+    case SVC_ResumeOSInterrupts:
+        Os_ResumeOSInterrupts_Internal();
+        break;
     default:
         ret = E_OS_NOFUNC;
         break;
@@ -1477,7 +1755,7 @@ void OS_SVC(uint32 *Stack_Frame)
         ErrorHook(ret);
     }
 
-    Stack_Frame[0] = (uint32)ret;
+    Stack_Frame[0] = (os_addr_t)ret;
 }
 
 /* C helper called from pure-assembly PendSV_Handler */
@@ -1491,7 +1769,7 @@ __attribute__((used)) uint32 *Os_SwitchContext(uint32 *psp)
     }
     else
     {
-        if (((uint32)psp <= cur->_E_PSP_Task) || (*(const uint32 *)cur->_E_PSP_Task != OS_STACK_CANARY))
+        if (((os_addr_t)psp <= cur->_E_PSP_Task) || (*(const uint32 *)cur->_E_PSP_Task != OS_STACK_CANARY))
         {
             MyRTOS_StackOverflowHook(cur);
         }
@@ -1503,51 +1781,62 @@ __attribute__((used)) uint32 *Os_SwitchContext(uint32 *psp)
         PostTaskHook();
         OS_Control.CurrentTask = OS_Control.NextTask;
         OS_Control.NextTask = NULL_PTR;
+        /* Restore incoming task's BASEPRI interrupt mask state */
+        OS_SetBASEPRI(OS_Control.CurrentTask->CurrentBasepri);
         PreTaskHook();
     }
 
     return OS_Control.CurrentTask->Current_PSP;
 }
 
-/* Pure-assembly PendSV handler: portable across Cortex-M3 and Cortex-M4/M4F */
+#if !defined(__HOST_TEST__)
+/*
+ * Pure-assembly PendSV handler: portable across Cortex-M3 and Cortex-M4/M4F.
+ * Saves/restores EXC_RETURN per task so mixed FPU / non-FPU tasks never corrupt stack frames.
+ */
 __attribute__((naked)) void PendSV_Handler(void)
 {
     __asm volatile(
         "mrs   r0, psp           \n\t"
-        "stmdb r0!, {r4-r11}     \n\t"
 #if (OS_HAS_FPU == 1U)
         "tst   lr, #0x10         \n\t"
         "it    eq                \n\t"
         "vstmdbeq r0!, {s16-s31} \n\t"
 #endif
-        "push  {r3, lr}          \n\t"
+        "stmdb r0!, {r4-r11}     \n\t"
+        "stmdb r0!, {lr}         \n\t"  /* save outgoing task's EXC_RETURN */
         "bl    Os_SwitchContext  \n\t"
-        "pop   {r3, lr}          \n\t"
+        "ldmia r0!, {lr}         \n\t"  /* restore incoming task's EXC_RETURN */
+        "ldmia r0!, {r4-r11}     \n\t"
 #if (OS_HAS_FPU == 1U)
         "tst   lr, #0x10         \n\t"
         "it    eq                \n\t"
         "vldmiaeq r0!, {s16-s31} \n\t"
 #endif
-        "ldmia r0!, {r4-r11}     \n\t"
         "msr   psp, r0           \n\t"
         "bx    lr                \n\t"
     );
 }
+#endif
 
 void MYRTOS_Update_TasksWaitingTime(void)
 {
     uint32 i;
+    Task_ref *task;
 
     for (i = 0UL; i < OS_Control.NoOfActiveTasks; i++)
     {
-        if ((OS_Control.OSTasks[i]->TaskState == WAITING) &&
-            (OS_Control.OSTasks[i]->TimingWaiting.Blocking == Enable))
+        task = OS_Control.OSTasks[i];
+        if ((task != NULL_PTR) &&
+            (task->TaskState == WAITING) &&
+            (task->TimingWaiting.Blocking == Enable))
         {
-            OS_Control.OSTasks[i]->TimingWaiting.Ticks_Count--;
-            if (OS_Control.OSTasks[i]->TimingWaiting.Ticks_Count == 0UL)
+            task->TimingWaiting.Ticks_Count--;
+            if (task->TimingWaiting.Ticks_Count == 0UL)
             {
-                OS_Control.OSTasks[i]->TimingWaiting.Blocking = Disable;
-                OS_Control.OSTasks[i]->TaskState = READY;
+                task->TimingWaiting.Blocking = Disable;
+                task->TaskState = READY;
+                Os_ReadyEnqueue(task);
             }
         }
     }
@@ -1557,8 +1846,6 @@ void MYRTOS_Update_TasksWaitingTime(void)
     {
         (void)Os_IncrementCounter_Internal(0U);
     }
-
-    MYRTOS_Update_Sch_teble();
 
     if (OS_Control.OSmodeID == OsRunning)
     {

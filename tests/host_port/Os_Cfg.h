@@ -10,6 +10,9 @@
 #define TASK2_ID                (2U)
 #define TASK3_ID                (3U)
 
+#define OS_RES_0_ID             (0U)
+#define OS_RES_1_ID             (1U)
+
 #define OS_COUNTER_SYS_ID       (0U)
 #define OS_COUNTER_AUX_ID       (1U)
 
