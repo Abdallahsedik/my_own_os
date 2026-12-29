@@ -5,91 +5,90 @@
  *      Author: pc
  */
 
-
-
-
-#include"MyRtos_FIFO.h"
+#include "MyRtos_FIFO.h"
 #include "Std_Types.h"
-/* *********************************** */
-Buffer_status FIFO_init (FIFO_Buf_t* fifo,element_type* buff , unsigned int length){
 
-	if(!buff )
-		return FIFO_NULL;
+Buffer_status FIFO_init(FIFO_Buf_t* fifo, element_type* buff, uint32 length)
+{
+    if ((fifo == NULL_PTR) || (buff == NULL_PTR) || (length == 0UL))
+    {
+        return FIFO_NULL;
+    }
 
-	fifo->base = buff ;
-	fifo->head = fifo->base ;
-	fifo->tail = fifo->base ;
-	fifo->length = length;
-	fifo->counter=0;
+    fifo->base    = buff;
+    fifo->head    = fifo->base;
+    fifo->tail    = fifo->base;
+    fifo->length  = length;
+    fifo->counter = 0UL;
 
-	return FIFO_NO_ERROR;
-
+    return FIFO_NO_ERROR;
 }
 
-/* *********************************** */
 Buffer_status FIFO_enqueue(FIFO_Buf_t* fifo, element_type item)
 {
-	if (fifo == NULL_PTR)
-		return FIFO_NULL;
+    if ((fifo == NULL_PTR) || (fifo->base == NULL_PTR) || (fifo->length == 0UL) || (item == NULL_PTR))
+    {
+        return FIFO_NULL;
+    }
 
-	if (!fifo->base || !fifo->length)
-		return FIFO_NULL;
+    if (fifo->counter == fifo->length)
+    {
+        return FIFO_FULL;
+    }
 
-	if (item == NULL_PTR)
-		return FIFO_NULL;
+    *(fifo->tail) = item;
+    fifo->counter++;
 
-	if ((fifo->head == fifo->tail) && (fifo->counter == fifo->length))
-		return FIFO_FULL;
+    if (fifo->tail == (fifo->base + (fifo->length - 1UL)))
+    {
+        fifo->tail = fifo->base;
+    }
+    else
+    {
+        fifo->tail++;
+    }
 
-	*(fifo->tail) = item;
-	fifo->counter++;
-
-	if (fifo->tail == (fifo->base + fifo->length - 1))
-		fifo->tail = fifo->base;
-	else
-		fifo->tail++;
-
-	return FIFO_NO_ERROR;
+    return FIFO_NO_ERROR;
 }
 
 Buffer_status FIFO_dequeue(FIFO_Buf_t* fifo, element_type* item)
 {
-	if (fifo == NULL_PTR)
-		return FIFO_NULL;
+    if ((fifo == NULL_PTR) || (fifo->base == NULL_PTR) || (fifo->length == 0UL) || (item == NULL_PTR))
+    {
+        return FIFO_NULL;
+    }
 
-	if (!fifo->base || !fifo->length)
-		return FIFO_NULL;
+    if (fifo->counter == 0UL)
+    {
+        return FIFO_EMPTY;
+    }
 
-	if (item == NULL_PTR)
-		return FIFO_NULL;
+    *item = *(fifo->head);
+    fifo->counter--;
 
-	if (fifo->head == fifo->tail)
-		return FIFO_EMPTY;
+    if (fifo->head == (fifo->base + (fifo->length - 1UL)))
+    {
+        fifo->head = fifo->base;
+    }
+    else
+    {
+        fifo->head++;
+    }
 
-	*item = *(fifo->head);
-	fifo->counter--;
-
-	if (fifo->head == (fifo->base + fifo->length - 1))
-		fifo->head = fifo->base;
-	else
-		fifo->head++;
-
-	return FIFO_NO_ERROR;
+    return FIFO_NO_ERROR;
 }
-
-
-/* *********************************** */
 
 Buffer_status FIFO_is_full(FIFO_Buf_t* fifo)
 {
-	if (fifo == NULL_PTR)
-		return FIFO_NULL;
+    if ((fifo == NULL_PTR) || (fifo->head == NULL_PTR) || (fifo->base == NULL_PTR) || (fifo->tail == NULL_PTR))
+    {
+        return FIFO_NULL;
+    }
 
-	if (!fifo->head || !fifo->base || !fifo->tail)
-		return FIFO_NULL;
+    if (fifo->counter == fifo->length)
+    {
+        return FIFO_FULL;
+    }
 
-	if (fifo->counter == fifo->length)
-		return FIFO_FULL;
-
-	return FIFO_NO_ERROR;
+    return FIFO_NO_ERROR;
 }

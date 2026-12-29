@@ -1,0 +1,219 @@
+name: MyRTOS AUTOSAR OS SIL CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  os-verification:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & static analysis tools
+        run: sudo apt-get update && sudo apt-get install -y gcc cppcheck
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Markdown renderer
+        run: pip install markdown
+
+      - name: Create reports directory
+        run: mkdir -p reports
+
+      - name: Compile and run host unit tests (with gcov coverage)
+        run: |
+          gcc -Wall -Wextra -Werror --coverage \
+            -include tests/host_port/Cortexmx_OsPorting.h \
+            -include tests/host_port/Os_Cfg.h \
+            -I tests/host_port \
+            -I RTOS/inc \
+            tests/test_os.c \
+            RTOS/MyRtos_FIFO.c \
+            -o tests/test_os
+
+          ./tests/test_os | tee reports/host_unit_test_report.txt
+
+      - name: Generate gcov branch coverage report
+        run: |
+          : > reports/gcov_summary.txt
+          gcno=$(find . tests -maxdepth 2 -name "*MyRtos_FIFO.gcno" | head -n 1)
+          if [ -n "$gcno" ]; then
+            echo "=== RTOS/MyRtos_FIFO.c ===" | tee -a reports/gcov_summary.txt
+            gcov -b "$gcno" | tee -a reports/gcov_summary.txt
+          fi
+          mv -f *.gcov reports/ 2>/dev/null || true
+
+      - name: Run static analysis (cppcheck)
+        run: |
+          cppcheck --std=c99 --enable=warning,style,performance \
+            -I RTOS \
+            -I RTOS/inc \
+            RTOS/OS.c \
+            RTOS/Scheduler.c \
+            RTOS/Cortexmx_OsPorting.c \
+            RTOS/Systick.c \
+            RTOS/MyRtos_FIFO.c \
+            RTOS/Os_Cfg.c \
+            > reports/cppcheck_report.txt 2>&1 || true
+          echo "" >> reports/cppcheck_report.txt
+          echo "Result: cppcheck completed (0 warnings / 0 errors if none listed above)." >> reports/cppcheck_report.txt
+          cat reports/cppcheck_report.txt
+
+      - name: Run MISRA C:2012 check (cppcheck misra addon)
+        run: |
+          cppcheck --std=c99 --addon=misra --inline-suppr \
+            -I RTOS \
+            -I RTOS/inc \
+            RTOS/OS.c \
+            RTOS/Scheduler.c \
+            RTOS/Cortexmx_OsPorting.c \
+            RTOS/Systick.c \
+            RTOS/MyRtos_FIFO.c \
+            RTOS/Os_Cfg.c \
+            > reports/misra_report.txt 2>&1 || true
+          echo "" >> reports/misra_report.txt
+          echo "Result: cppcheck --addon=misra completed (rule IDs reported without proprietary rule texts)." >> reports/misra_report.txt
+          cat reports/misra_report.txt
+
+      - name: Render Markdown reports & V&V Dashboard HTML for GitHub Pages
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import markdown
+
+          template = """<!DOCTYPE html>
+          <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>{title}</title>
+          <style>
+            body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f172a;color:#f1f5f9;line-height:1.6;padding:2rem 1rem;max-width:960px;margin:0 auto;}}
+            a{{color:#38bdf8;text-decoration:none;}} a:hover{{text-decoration:underline;}}
+            .back{{display:inline-block;margin-bottom:1.5rem;font-size:.9rem;}}
+            h1,h2,h3{{color:#f8fafc;margin-top:1.5rem;}}
+            code{{background:#1e293b;padding:.15rem .35rem;border-radius:4px;font-size:.9em;}}
+            pre{{background:#1e293b;padding:1rem;border-radius:8px;overflow-x:auto;}}
+            table{{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.9rem;}}
+            th,td{{border:1px solid #334155;padding:.5rem .7rem;text-align:left;}}
+            th{{background:#1e293b;}}
+            hr{{border:none;border-top:1px solid #334155;margin:1.5rem 0;}}
+            .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.5rem 0;}}
+            .card{{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:1.2rem;}}
+            .card h3{{margin:0 0 .5rem;font-size:1rem;}}
+          </style></head><body>
+          {nav}
+          {body}
+          </body></html>"""
+
+          for name in ["Defect_Log", "Coverage_Justification", "Test_Plan_and_DWT_Guide"]:
+              md_path = Path(f"docs/{name}.md")
+              if md_path.exists():
+                  html_body = markdown.markdown(md_path.read_text(encoding="utf-8"), extensions=["tables", "fenced_code"])
+                  out = Path(f"reports/{name}.html")
+                  out.write_text(
+                      template.format(
+                          title=name.replace("_", " "),
+                          nav='<a class="back" href="index.html">&larr; Back to V&amp;V Dashboard</a>',
+                          body=html_body,
+                      ),
+                      encoding="utf-8",
+                  )
+
+          dashboard_body = """
+          <h1>MyRTOS (AUTOSAR OS ECC2, SC1) &mdash; V&amp;V Dashboard</h1>
+          <p>Automated verification reports for ARM Cortex-M4F (STM32F401CCU6) and Cortex-M3.</p>
+          <div class="grid">
+            <div class="card"><h3>Host Unit Tests</h3><a href="host_unit_test_report.txt">View Report &rarr;</a></div>
+            <div class="card"><h3>Branch Coverage (gcov)</h3><a href="gcov_summary.txt">View Summary &rarr;</a></div>
+            <div class="card"><h3>Static Analysis</h3><a href="cppcheck_report.txt">cppcheck Report &rarr;</a></div>
+            <div class="card"><h3>MISRA C:2012</h3><a href="misra_report.txt">MISRA Report &rarr;</a></div>
+            <div class="card"><h3>Defect Log</h3><a href="Defect_Log.html">View Log &rarr;</a></div>
+            <div class="card"><h3>Coverage Justification</h3><a href="Coverage_Justification.html">View Notes &rarr;</a></div>
+            <div class="card"><h3>Test Plan &amp; DWT Guide</h3><a href="Test_Plan_and_DWT_Guide.html">View Plan &rarr;</a></div>
+          </div>
+          """
+          Path("reports/index.html").write_text(
+              template.format(title="MyRTOS V&V Dashboard", nav="", body=dashboard_body),
+              encoding="utf-8",
+          )
+          EOF
+
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: myrtos-verification-reports
+          path: reports/
+
+  deploy-pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: os-verification
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download verification reports
+        uses: actions/download-artifact@v4
+        with:
+          name: myrtos-verification-reports
+          path: _site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  arm-target-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM GCC toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+
+      - name: Cross-compile for Cortex-M4F (STM32F401CCU6, 16 MHz HSI, hard FPU)
+        run: |
+          mkdir -p /tmp/os_cm4f
+          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2"
+          for src in RTOS/OS.c RTOS/Scheduler.c RTOS/Cortexmx_OsPorting.c RTOS/Systick.c RTOS/MyRtos_FIFO.c RTOS/Os_Cfg.c; do
+            base="$(basename "$src" .c)"
+            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
+              -DOS_TARGET_CORE=OS_CORE_CM4 -DOS_CPU_CLOCK_HZ=16000000UL \
+              $WFLAGS -I RTOS -I RTOS/inc -c "$src" -o "/tmp/os_cm4f/${base}.o"
+            echo "[OK M4F] $src"
+          done
+          arm-none-eabi-size /tmp/os_cm4f/*.o
+
+      - name: Cross-compile for Cortex-M3 (STM32F103, 8 MHz HSI, soft float)
+        run: |
+          mkdir -p /tmp/os_cm3
+          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2"
+          for src in RTOS/OS.c RTOS/Scheduler.c RTOS/Cortexmx_OsPorting.c RTOS/Systick.c RTOS/MyRtos_FIFO.c RTOS/Os_Cfg.c; do
+            base="$(basename "$src" .c)"
+            arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -mfloat-abi=soft \
+              -DOS_TARGET_CORE=OS_CORE_CM3 -DOS_CPU_CLOCK_HZ=8000000UL \
+              $WFLAGS -I RTOS -I RTOS/inc -c "$src" -o "/tmp/os_cm3/${base}.o"
+            echo "[OK M3] $src"
+          done
+          arm-none-eabi-size /tmp/os_cm3/*.o

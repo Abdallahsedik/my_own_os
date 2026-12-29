@@ -8,9 +8,19 @@
 #ifndef OS_CFG_H_
 #define OS_CFG_H_
 
-#define IDLE_ID   0
-#define TASK1_ID  1
-#define TASK2_ID  2
-#define TASK3_ID  3
+/* Task IDs */
+#define IDLE_ID                 (0U)
+#define TASK1_ID                (1U)
+#define TASK2_ID                (2U)
+#define TASK3_ID                (3U)
+
+/* Counter IDs */
+#define OS_COUNTER_SYS_ID       (0U)
+
+/* Alarm IDs */
+#define OS_ALARM_0_ID           (0U)
+
+/* Schedule Table IDs */
+#define OS_SCHTBL_0_ID          (0U)
 
 #endif /* OS_CFG_H_ */
