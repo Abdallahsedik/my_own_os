@@ -36,12 +36,15 @@ void OS_FaultCapture(const uint32 *frame, uint32 exc_return, uint32 fault_type)
     OS_GET_PSP(psp_val);
     __asm volatile("mrs %0, msp" : "=r"(msp_val) :: "memory");
 
+    uint32 cfsr = OS_SCB_REG->CFSR;
+
     g_os_fault_info.active     = 1UL;
     g_os_fault_info.fault_type = fault_type;
-    g_os_fault_info.cfsr       = OS_SCB_REG->CFSR;
+    g_os_fault_info.cfsr       = cfsr;
     g_os_fault_info.hfsr       = OS_SCB_REG->HFSR;
-    g_os_fault_info.mmfar      = OS_SCB_REG->MMFAR;
-    g_os_fault_info.bfar       = OS_SCB_REG->BFAR;
+    /* Only capture MMFAR/BFAR when valid bits are set (avoid stale addresses) */
+    g_os_fault_info.mmfar      = ((cfsr & (1UL << 7UL)) != 0UL) ? OS_SCB_REG->MMFAR : 0UL;
+    g_os_fault_info.bfar       = ((cfsr & (1UL << 15UL)) != 0UL) ? OS_SCB_REG->BFAR : 0UL;
     g_os_fault_info.psp        = psp_val;
     g_os_fault_info.msp        = msp_val;
     g_os_fault_info.exc_return = exc_return;
@@ -186,8 +189,9 @@ void HW_Init(void)
 #if (OS_HAS_FPU == 1U)
     /* Enable full access to CP10 and CP11 (hardware FPU on Cortex-M4F) */
     OS_SCB_CPACR |= OS_SCB_CPACR_FPU_FULL;
-    /* Disable lazy/automatic stacking so per-task EXC_RETURN frame layout is exact */
-    OS_SCB_FPCCR &= ~(OS_SCB_FPCCR_ASPEN_MSK | OS_SCB_FPCCR_LSPEN_MSK);
+    /* ARM AN298 Table 2: OS with FPU tasks needs ASPEN=1, LSPEN=0 so hardware sets CONTROL.FPCA
+     * and EXC_RETURN bit 4 tracks FPU usage per task without lazy-stacking ambiguity. */
+    OS_SCB_FPCCR = (OS_SCB_FPCCR | OS_SCB_FPCCR_ASPEN_MSK) & ~OS_SCB_FPCCR_LSPEN_MSK;
 #endif
 
     /*

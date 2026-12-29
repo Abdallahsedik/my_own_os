@@ -2,13 +2,15 @@
 
 ## Measured Host Unit Test Coverage (`gcov -b`)
 
-| Module | Line Coverage | Branches Executed | Branches Taken ≥ 1 | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| `RTOS/MyRtos_FIFO.c` | **97.30%** (36/37) | **100.00%** (40/40) | **75.00%** (30/40) | Remaining untaken sub-conditions are compound defensive `NULL` pointer checks on internal pointers (`fifo->base == NULL_PTR`, `fifo->head == NULL_PTR`, `fifo->tail == NULL_PTR`) after valid `FIFO_init()`. |
+| Module | Line Coverage | Notes |
+| :--- | :--- | :--- |
+| `RTOS/MyRtos_FIFO.c` | **97.3%** (36/37 lines, 100% branches executed) | Remaining untaken sub-conditions are defensive `NULL` pointer checks on internal pointers after valid `FIFO_init()`. |
+| `RTOS/Scheduler.c` | **53.1%** | Covers ready lists, task lifecycle, resources, events, counters, alarms, schedule tables, and tick/delay updates via the real `OS_SVC` dispatcher. Uncovered paths are primarily target-only `PendSV_Handler` assembly, hardware `SVC_Call`, and error branches not yet exercised. |
+| `RTOS/OS.c` | **18.8%** | Covers the public API wrappers routed through the synthetic host `OS_SVC_Call`. Uncovered paths are primarily `Start_OS()` (which enters `OS_LaunchFirstTask` and never returns on target) and unexercised API wrappers. |
 
 ## Host vs. Target Coverage Scope
 
-The following modules contain ARM Cortex-M assembly or hardware register accesses and are verified on target hardware (STM32F401CCU6 / Cortex-M3) rather than x86_64 host:
+The following modules/paths contain ARM Cortex-M assembly or hardware register accesses and must be verified on target hardware (STM32F401CCU6 / Cortex-M3):
 
 - `RTOS/Cortexmx_OsPorting.c`: `SVC_Handler`, `OS_LaunchFirstTask`, `SysTick_Handler`, `HW_Init`, fault traps (`HardFault_Handler`, `MemManage_Handler`, `BusFault_Handler`, `UsageFault_Handler`).
 - `RTOS/Systick.c`: Direct writes to Cortex-M `STK_REG` (`0xE000E010`) and `OS_SCB_REG` (`0xE000ED00`).

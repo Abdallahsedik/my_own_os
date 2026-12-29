@@ -33,9 +33,9 @@ arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
   -DOS_TARGET_CORE=OS_CORE_CM4 \
   -DOS_CPU_CLOCK_HZ=16000000UL \
   -Wall -Wextra -Werror -Wconversion -Wsign-conversion \
-  -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2 \
+  -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -ffreestanding -fno-tree-loop-distribute-patterns -std=gnu99 -O2 \
   -I RTOS -I RTOS/inc \
-  -T Inc/STM32F401CCUX_FLASH.ld -nostartfiles -Wl,--gc-sections \
+  -T Inc/STM32F401CCUX_FLASH.ld -nostdlib -Wl,--gc-sections \
   Inc/startup_stm32f401ccux.s Inc/system_stm32f4xx.c App/main.c \
   RTOS/OS.c RTOS/Scheduler.c RTOS/Cortexmx_OsPorting.c \
   RTOS/Systick.c RTOS/MyRtos_FIFO.c RTOS/Os_Cfg.c \

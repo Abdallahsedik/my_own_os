@@ -451,7 +451,8 @@ static void test_real_schedule_tables(void)
     {
         TEST_ASSERT_EQ_U32(E_OK, IncrementCounter(OS_COUNTER_AUX_ID), "inc for EP1");
     }
-    TEST_ASSERT_EQ_U32(READY, TasksPool[TASK3_ID].TaskState, "EP1 activated task3");
+    TEST_ASSERT_TRUE(OS_Control.NextTask == &TasksPool[TASK3_ID], "EP1 selected task3 as NextTask");
+    TEST_ASSERT_EQ_U32(RUNNING, TasksPool[TASK3_ID].TaskState, "EP1 marked task3 RUNNING for switch");
 
     /* Duration 12 ends at tick 14 -> ST1 becomes RUNNING */
     for (i = 0UL; i < 2UL; i++)

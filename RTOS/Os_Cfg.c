@@ -14,7 +14,7 @@ extern void task3(void);
 
 /* OSEK priority convention: higher number = higher priority (IdleTask MUST be 0) */
 const TaskConfig_t TaskConfigTable[] = {
-    { MyRtos_IDLE_Task, 304UL,  OS_IDLE_PRIORITY, "IdleTask", 1U, TASK_BASIC,    1U, FULL_PREEMPTIVE },
+    { MyRtos_IDLE_Task, 304UL,  OS_IDLE_PRIORITY, "IdleTask", 0U, TASK_BASIC,    1U, FULL_PREEMPTIVE },
     { task1,            1024UL, 1U,               "task_1",   1U, TASK_EXTENDED, 1U, FULL_PREEMPTIVE },
     { task2,            1024UL, 3U,               "task_2",   1U, TASK_EXTENDED, 1U, NON_PREEMPTIVE  },
     { task3,            1024UL, 5U,               "task_3",   1U, TASK_BASIC,    3U, FULL_PREEMPTIVE },

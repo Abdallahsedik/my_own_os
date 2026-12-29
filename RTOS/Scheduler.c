@@ -73,6 +73,10 @@ static void Os_ReadyEnqueue(Task_ref *task)
     }
 
     p = task->priority;
+    if ((OS_Control.ReadyTail[p] == task) || (task->NextReady != NULL_PTR))
+    {
+        return;
+    }
     task->NextReady = NULL_PTR;
 
     if (OS_Control.ReadyTail[p] != NULL_PTR)

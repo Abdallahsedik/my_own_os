@@ -39,6 +39,7 @@ jobs:
 
       - name: Compile and run real host unit tests (links Scheduler.c + OS.c + ASan/UBSan + gcov)
         run: |
+          set -o pipefail
           gcc -Wall -Wextra -Werror --coverage \
             -fsanitize=address,undefined -fno-omit-frame-pointer \
             -include tests/host_port/Cortexmx_OsPorting.h \
@@ -67,6 +68,7 @@ jobs:
 
       - name: Run static analysis (cppcheck, strict exit code)
         run: |
+          set -o pipefail
           cppcheck --std=c99 -D__CPPCHECK__ --error-exitcode=1 \
             --enable=warning,style,performance \
             -I RTOS \
@@ -82,6 +84,7 @@ jobs:
 
       - name: Run MISRA C:2012 check (cppcheck misra addon, strict exit code)
         run: |
+          set -o pipefail
           cppcheck --std=c99 -D__CPPCHECK__ --error-exitcode=1 \
             --addon=misra --inline-suppr \
             -I RTOS \
