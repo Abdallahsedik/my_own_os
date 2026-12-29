@@ -198,7 +198,7 @@ jobs:
       - name: Cross-compile AND LINK STM32F401CCU6 firmware (Cortex-M4F, 16 MHz HSI, hard FPU)
         run: |
           mkdir -p /tmp/os_cm4f
-          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2"
+          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2 -ffreestanding -fno-tree-loop-distribute-patterns"
           arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
             -DOS_TARGET_CORE=OS_CORE_CM4 -DOS_CPU_CLOCK_HZ=16000000UL \
             $WFLAGS -I RTOS -I RTOS/inc \
@@ -218,7 +218,7 @@ jobs:
       - name: Cross-compile for Cortex-M3 (STM32F103, 8 MHz HSI, soft float)
         run: |
           mkdir -p /tmp/os_cm3
-          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2"
+          WFLAGS="-Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wundef -std=gnu99 -O2 -ffreestanding -fno-tree-loop-distribute-patterns"
           for src in RTOS/OS.c RTOS/Scheduler.c RTOS/Cortexmx_OsPorting.c RTOS/Systick.c RTOS/MyRtos_FIFO.c RTOS/Os_Cfg.c; do
             base="$(basename "$src" .c)"
             arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -mfloat-abi=soft \
