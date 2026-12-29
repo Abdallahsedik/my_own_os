@@ -127,7 +127,9 @@ void MyRtos_IDLE_Task(void)
 {
     for (;;)
     {
+        #if !defined(__HOST_TEST__)
         __asm volatile("wfe");
+        #endif
         Idle_task_LED ^= 1U;
     }
 }
