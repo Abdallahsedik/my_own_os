@@ -119,8 +119,6 @@ __attribute__((naked)) void UsageFault_Handler(void)
 
 void SysTick_Handler(void)
 {
-    uint32 current_psp = 0UL;
-
     Systick_LED ^= 1U;
     /* Guard against boot race: do not inspect PSP or tick tasks until first task is launched */
     if (OS_Control.FirstTaskLaunched == 0U)
@@ -130,6 +128,7 @@ void SysTick_Handler(void)
 
     if ((OS_Control.OSmodeID == OsRunning) && (OS_Control.CurrentTask != NULL_PTR))
     {
+        uint32 current_psp = 0UL;
         /* Read live PSP (not stale saved Current_PSP) and verify stack canary */
         OS_GET_PSP(current_psp);
         if ((current_psp <= (uint32)OS_Control.CurrentTask->_E_PSP_Task) ||

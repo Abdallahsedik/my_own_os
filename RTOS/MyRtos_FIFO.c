@@ -78,7 +78,7 @@ Buffer_status FIFO_dequeue(FIFO_Buf_t* fifo, element_type* item)
     return FIFO_NO_ERROR;
 }
 
-Buffer_status FIFO_is_full(FIFO_Buf_t* fifo)
+Buffer_status FIFO_is_full(const FIFO_Buf_t* fifo)
 {
     if ((fifo == NULL_PTR) || (fifo->head == NULL_PTR) || (fifo->base == NULL_PTR) || (fifo->tail == NULL_PTR))
     {

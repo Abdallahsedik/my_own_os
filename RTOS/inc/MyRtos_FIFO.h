@@ -34,6 +34,6 @@ typedef enum
 Buffer_status FIFO_init(FIFO_Buf_t* fifo, element_type* buff, uint32 length);
 Buffer_status FIFO_enqueue(FIFO_Buf_t* fifo, element_type item);
 Buffer_status FIFO_dequeue(FIFO_Buf_t* fifo, element_type* item);
-Buffer_status FIFO_is_full(FIFO_Buf_t* fifo);
+Buffer_status FIFO_is_full(const FIFO_Buf_t* fifo);
 
 #endif /* INC_MYRTOS_FIFO_H_ */
