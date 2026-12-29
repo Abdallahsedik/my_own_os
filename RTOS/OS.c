@@ -179,7 +179,7 @@ StatusType Os_Delay(uint32 NoTicks)
 
 StatusType GetTaskState(TaskType TaskID, TaskStateRefType State)
 {
-    Task_ref* Task = Os_GetTask(TaskID);
+    const Task_ref* Task = Os_GetTask(TaskID);
 
     if ((Task == NULL_PTR) || (State == NULL_PTR))
     {

@@ -462,7 +462,6 @@ StatusType OS_SVC_Call(SVC_ID svc_id, os_addr_t arg0, os_addr_t arg1, os_addr_t 
 void MYRTOS_Update_Sch_teble(void)
 {
     uint32 i;
-    Task_ref *task;
 
     OS_Control.ReadyBitmap = 0UL;
     for (i = 0UL; i < OS_MAX_PRIORITIES; i++)
@@ -472,7 +471,7 @@ void MYRTOS_Update_Sch_teble(void)
     }
     for (i = 0UL; i < OS_Control.NoOfActiveTasks; i++)
     {
-        task = OS_Control.OSTasks[i];
+        Task_ref *task = OS_Control.OSTasks[i];
         if ((task != NULL_PTR) && (task->TaskState == READY))
         {
             Os_ReadyEnqueue(task);
@@ -483,7 +482,7 @@ void MYRTOS_Update_Sch_teble(void)
 void Decide_whatNext(void)
 {
     Task_ref* Cur = OS_Control.CurrentTask;
-    Task_ref* Highest = NULL_PTR;
+    const Task_ref* Highest = NULL_PTR;
     Task_ref* Pick = NULL_PTR;
     uint8 SwitchNeeded = 0U;
     uint32 primask = OS_EnterCritical();
@@ -851,7 +850,6 @@ StatusType Os_ReleaseResource_Internal(ResourceType ResID)
 StatusType Os_Schedule_Internal(void)
 {
     Task_ref* Cur = OS_Control.CurrentTask;
-    SchedulingType_t Saved;
 
     if (Cur == NULL_PTR)
     {
@@ -869,7 +867,7 @@ StatusType Os_Schedule_Internal(void)
 
     if (OS_Control.OSmodeID == OsRunning)
     {
-        Saved = Cur->SchedType;
+        SchedulingType_t Saved = Cur->SchedType;
         Cur->SchedType = FULL_PREEMPTIVE;
         Decide_whatNext();
         Cur->SchedType = Saved;
@@ -943,7 +941,7 @@ StatusType Os_ClearEvent_Internal(EventMaskType Mask)
 
 StatusType Os_GetEvent_Internal(TaskType TaskID, EventMaskRefType Event)
 {
-    Task_ref* Task = Os_GetTask(TaskID);
+    const Task_ref* Task = Os_GetTask(TaskID);
 
     if ((Task == NULL_PTR) || (Event == NULL_PTR))
     {
@@ -1135,7 +1133,7 @@ static void Os_ProcessScheduleTables(CounterType CounterID)
 
 StatusType Os_StartScheduleTableRel_Internal(ScheduleTableType ScheduleTableID, TickType Offset)
 {
-    ScheduleTable_t* st;
+    const ScheduleTable_t* st;
     const Counter_t* ctr;
     TickType startTick;
 
@@ -1165,7 +1163,7 @@ StatusType Os_StartScheduleTableRel_Internal(ScheduleTableType ScheduleTableID, 
 
 StatusType Os_StartScheduleTableAbs_Internal(ScheduleTableType ScheduleTableID, TickType Start)
 {
-    ScheduleTable_t* st;
+    const ScheduleTable_t* st;
     const Counter_t* ctr;
 
     if (ScheduleTableID >= NumberOfConfiguredScheduleTables)
@@ -1828,11 +1826,9 @@ __attribute__((naked)) void PendSV_Handler(void)
 void MYRTOS_Update_TasksWaitingTime(void)
 {
     uint32 i;
-    Task_ref *task;
-
     for (i = 0UL; i < OS_Control.NoOfActiveTasks; i++)
     {
-        task = OS_Control.OSTasks[i];
+        Task_ref *task = OS_Control.OSTasks[i];
         if ((task != NULL_PTR) &&
             (task->TaskState == WAITING) &&
             (task->TimingWaiting.Blocking == Enable))
